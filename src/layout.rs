@@ -96,7 +96,7 @@ impl Scene {
             hover_amount,
             current,
         } = *self;
-        let u = (w / 1920.).min(h / 1200.).max(0.6);
+        let u = ui_scale(w, h);
         let side = if design == Design::Fan { 9. } else { 7. };
         let mut cards = Vec::with_capacity(21);
         for i in (pos as usize).saturating_sub(10)..n.min(pos as usize + 11) {
@@ -236,6 +236,15 @@ pub fn track(x: f32, y: f32, w: f32, h: f32, u: f32) -> [f32; 2] {
     } else {
         [x / w, t / h]
     }
+}
+
+// Keep text legible on smaller panels without clipping the toolbar or settings.
+pub fn ui_scale(w: f32, h: f32) -> f32 {
+    (w / 1920.)
+        .min(h / 1200.)
+        .max(0.85)
+        .min(w / 1320.)
+        .min(h / 780.)
 }
 
 #[cfg(test)]

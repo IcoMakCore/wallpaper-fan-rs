@@ -12,7 +12,8 @@ pub struct Gpu {
     display: egl::Display,
     surface: egl::Surface,
     ctx: egl::Context,
-    _window: WlEglSurface,
+    window: WlEglSurface,
+    screen: Option<gl::NativeUniformLocation>,
     pub white: Tex,
 }
 pub fn rgb(n: u32) -> [f32; 3] {
@@ -91,11 +92,8 @@ impl Gpu {
             gl.viewport(0, 0, w, h);
             gl.enable(gl::BLEND);
             gl.blend_func(gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
-            gl.uniform_2_f32(
-                gl.get_uniform_location(pr, "screen").as_ref(),
-                w as f32,
-                h as f32,
-            );
+            let screen = gl.get_uniform_location(pr, "screen");
+            gl.uniform_2_f32(screen.as_ref(), w as f32, h as f32);
             gl.uniform_1_i32(gl.get_uniform_location(pr, "label").as_ref(), 1);
             let uniforms = ["rect", "pose", "style", "tint", "fan"]
                 .map(|s| gl.get_uniform_location(pr, s))
@@ -108,7 +106,8 @@ impl Gpu {
                 display,
                 surface,
                 ctx,
-                _window: window,
+                window,
+                screen,
                 white,
             };
             gpu.upload(
@@ -163,6 +162,14 @@ impl Gpu {
         unsafe {
             self.gl.clear_color(0., 0., 0., alpha);
             self.gl.clear(gl::COLOR_BUFFER_BIT)
+        }
+    }
+    pub fn resize(&self, w: i32, h: i32) {
+        self.window.resize(w, h, 0, 0);
+        unsafe {
+            self.gl.viewport(0, 0, w, h);
+            self.gl
+                .uniform_2_f32(self.screen.as_ref(), w as f32, h as f32);
         }
     }
     pub fn draw(&self, img: Tex, label: Option<Tex>, args: [[f32; 4]; 5]) {

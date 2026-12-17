@@ -425,7 +425,11 @@ impl Renderer {
                 continue;
             }
             let mut tex = self.textures.get(&(id, false)).copied().unwrap_or(g.white);
-            if c.i == a.index && self.back == Some(id) && (c.zoom > 0.04 || a.design == Design::Fan)
+            if c.i == a.index
+                && self.back == Some(id)
+                && (c.zoom > 0.04
+                    || a.design == Design::Fan
+                    || (a.design == Design::Carousel && c.rect[2] > 768.))
             {
                 tex = self.textures[&(id, true)]
             }

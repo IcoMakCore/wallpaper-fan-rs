@@ -188,7 +188,7 @@ fn main() -> Result<()> {
     if win.exit {
         return Ok(());
     }
-    let (w, h) = (win.app.w as i32, win.app.h as i32);
+    let (mut w, mut h) = (win.app.w as i32, win.app.h as i32);
     win.app.hub = layout::track(
         win.app.hub[0] * win.app.w,
         win.app.hub[1] * win.app.h,
@@ -276,6 +276,15 @@ fn main() -> Result<()> {
         }
         win.redraw |= scheduled;
         let a = &mut win.app;
+        if (w, h) != (a.w as i32, a.h as i32) {
+            (w, h) = (a.w as i32, a.h as i32);
+            renderer.gpu.resize(w, h);
+            a.generation += 1;
+            a.hub = layout::track(a.hub[0] * a.w, a.hub[1] * a.h, a.w, a.h, a.u());
+            if bench {
+                eprintln!("resize {w} {h}");
+            }
+        }
         a.tick();
         let update = renderer.update(a);
         let animate = capture.is_some()
@@ -326,6 +335,7 @@ fn main() -> Result<()> {
                     }
                 }
                 if first {
+                    eprintln!("buffer {w} {h}");
                     if let Some(i) = a.item() {
                         eprintln!("initial {:?} #{:06x}", i.state, i.accent);
                     }

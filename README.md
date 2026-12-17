@@ -2,7 +2,7 @@
 
 Browse a folder of still images in a **carousel, swatch deck or fan** and apply a wallpaper without leaving your Wayland session. Built in Rust for Linux, with optional Noctalia colour matching.
 
-[Download the first beta](https://github.com/IcoMakCore/wallpaper-fan-rs/releases/tag/v0.1.0-beta.1) · [Installation](#install) · [Controls](#controls) · [How it works](#how-it-works) · [Troubleshooting](#troubleshooting)
+[**Download Beta 2 for Linux x86-64 (1.8 MB)**](https://github.com/IcoMakCore/wallpaper-fan-rs/releases/download/v0.1.0-beta.2/wallpaper-fan-rs) · [Release notes](https://github.com/IcoMakCore/wallpaper-fan-rs/releases/tag/v0.1.0-beta.2) · [Installation](#install) · [Controls](#controls) · [How it works](#how-it-works) · [Troubleshooting](#troubleshooting)
 
 ![Recording of the picker browsing landscape wallpapers and switching between all three layouts](docs/demo.gif)
 
@@ -14,25 +14,32 @@ Click a screenshot for full resolution. These captures use original demo landsca
 
 ## Compatibility
 
-**Beta 1** targets Linux on Wayland with **wlr-layer-shell**, EGL and OpenGL ES 3. Tested interactively on Niri with Noctalia 5 on CachyOS x86-64. Sway and labwc passed headless rendering and interaction tests. Actual wallpaper changes on those two compositors still need testing. There is no X11, GNOME Shell, Windows or macOS backend.
+**Beta 2** targets Linux on Wayland with **wlr-layer-shell**, EGL and OpenGL ES 3. Tested interactively on Niri with Noctalia 5 on CachyOS x86-64. Sway and labwc passed headless rendering and interaction tests. Actual wallpaper changes on those two compositors still need testing. There is no X11, GNOME Shell, Windows or macOS backend.
 
 Runtime libraries include Wayland client and Wayland EGL, libxkbcommon, Cairo, Fontconfig, GLib and GdkPixbuf with JPEG support. Install the codecs for your files. Some GdkPixbuf builds use glycin and need bubblewrap. Optional tools include libvips for thumbnails and wl-clipboard for the settings fields.
 
 ## Install
 
-### Prebuilt beta for x86-64 Linux
+### Quick start for Linux x86-64
 
-Download **wallpaper-fan-rs-0.1.0-beta.1-linux-x86_64.tar.gz** and **SHA256SUMS** from the [release page](https://github.com/IcoMakCore/wallpaper-fan-rs/releases/tag/v0.1.0-beta.1) into the same folder. Run these commands there as your regular user.
+[Download the executable](https://github.com/IcoMakCore/wallpaper-fan-rs/releases/download/v0.1.0-beta.2/wallpaper-fan-rs) and open a terminal in the download folder. No extraction or Rust toolchain is needed.
 
 ```sh
-sha256sum -c SHA256SUMS
-tar -xzf wallpaper-fan-rs-0.1.0-beta.1-linux-x86_64.tar.gz
-cd wallpaper-fan-rs-0.1.0-beta.1-linux-x86_64
-./install.sh --prebuilt
-~/.local/bin/wallpaper-fan-rs preview
+chmod +x wallpaper-fan-rs
+./wallpaper-fan-rs preview
 ```
 
-Continue only if the checksum passes. This binary is dynamically linked and built on CachyOS. If the loader reports missing or incompatible library versions, use the source build below.
+Press Esc to exit the preview. Run `./wallpaper-fan-rs toggle` to apply wallpapers. To keep it on your PATH, use `install -Dm755 wallpaper-fan-rs "$HOME/.local/bin/wallpaper-fan-rs"`. This also upgrades an existing per-user install. To remove the standalone download, delete the file.
+
+The binary is dynamically linked and built on CachyOS. If the loader reports incompatible library versions, use the source build below. The [release page](https://github.com/IcoMakCore/wallpaper-fan-rs/releases/tag/v0.1.0-beta.2) includes checksums, third-party notices and an optional archive with a desktop launcher. To verify a download, save SHA256SUMS beside it and run `sha256sum --ignore-missing -c SHA256SUMS`. Check that your file reports OK.
+
+### Optional application menu launcher
+
+```sh
+tar -xzf wallpaper-fan-rs-0.1.0-beta.2-linux-x86_64.tar.gz
+cd wallpaper-fan-rs-0.1.0-beta.2-linux-x86_64
+./install.sh --prebuilt
+```
 
 ### Build from source
 
@@ -43,7 +50,7 @@ sudo pacman -S --needed base-devel git pkgconf wayland libglvnd libxkbcommon cai
 ```
 
 ```sh
-git clone --branch v0.1.0-beta.1 --depth 1 https://github.com/IcoMakCore/wallpaper-fan-rs.git
+git clone --branch v0.1.0-beta.2 --depth 1 https://github.com/IcoMakCore/wallpaper-fan-rs.git
 cd wallpaper-fan-rs
 ./install.sh
 ~/.local/bin/wallpaper-fan-rs preview
@@ -85,6 +92,10 @@ Mod+Shift+W { spawn "wallpaper-fan-rs" "toggle"; }
 
 Drag the fan hub along an edge to move it. Use the colour strip to jump to a different image. Settings include separate animation and fade speeds from 0.5× to 2×. **Grow in** zooms into the selected wallpaper and fades once the command succeeds. **Transition** leaves the effect to your command. **Stay open** keeps the picker visible after selection.
 
+## Display scaling
+
+Beta 2 uses the Wayland fractional scale and viewporter protocols when available, with integer buffer scaling as a fallback. The picker draws at the output pixel resolution, converts pointer events back into that coordinate system and resizes its EGL surface when the display changes. Smaller screens use larger controls than in Beta 1. A low-resolution source image can still look soft when enlarged.
+
 ## How it works
 
 The picker draws a Wayland overlay using OpenGL ES and Cairo. Background workers prioritise the selected image and nearby cards. Thumbnails are cropped to 768 × 432. The selected image gets a larger preview. A damaged image is blocked when detected, and broken thumbnails are rebuilt.
@@ -112,7 +123,7 @@ A second toggle talks to the open window over a session socket. Closing the pick
 
 ## Uninstall
 
-Close the picker and run `./uninstall.sh` from the extracted archive or source tree. It removes the per-user executable and launcher. Settings, favourites, caches and original images are preserved. Remove any key binding you added yourself.
+For a standalone executable, close it and delete the downloaded or installed file. For a scripted installation, close the picker and run `./uninstall.sh` from the extracted archive or source tree. It removes the per-user executable and launcher. Settings, favourites, caches and original images are preserved. Remove any key binding you added yourself.
 
 ## Development and credits
 

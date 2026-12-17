@@ -160,7 +160,7 @@ impl App {
         }
     }
     pub fn u(&self) -> f32 {
-        (self.w / 1920.).min(self.h / 1200.).max(0.6)
+        ui_scale(self.w, self.h)
     }
     pub fn pad(&self) -> f32 {
         100f32.min(self.w * 0.04)

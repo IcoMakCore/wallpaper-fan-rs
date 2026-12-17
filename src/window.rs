@@ -25,13 +25,48 @@ use wayland_client::{
 };
 
 use crate::app::App;
+use smithay_client_toolkit::reexports::protocols::wp::{
+    fractional_scale::v1::client::{
+        wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+    },
+    viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
+};
 use smithay_client_toolkit::{
     reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
         Shape, WpCursorShapeDeviceV1,
     },
     seat::pointer::cursor_shape::CursorShapeManager,
 };
+wayland_client::delegate_noop!(Window: ignore WpViewporter);
+wayland_client::delegate_noop!(Window: ignore WpViewport);
+wayland_client::delegate_noop!(Window: ignore WpFractionalScaleManagerV1);
+
+// Wayland reports fractional scales in units of 1/120.
+fn pixels(logical: i32, scale: u32) -> i32 {
+    ((logical as i64 * scale as i64 + 60) / 120).max(1) as i32
+}
+impl wayland_client::Dispatch<WpFractionalScaleV1, ()> for Window {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state.preferred = Some(scale);
+            state.update_size();
+        }
+    }
+}
 pub struct Window {
+    output: Option<wl_output::WlOutput>,
+    viewport: Option<WpViewport>,
+    logical: (i32, i32),
+    preferred: Option<u32>,
+    integer: i32,
     pub registry_state: RegistryState,
     pub seat_state: SeatState,
     pub output_state: OutputState,
@@ -46,6 +81,41 @@ pub struct Window {
     pub app: App,
 }
 impl Window {
+    fn update_size(&mut self) {
+        let (w, h) = self.logical;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let scale = self.preferred.unwrap_or(self.integer as u32 * 120);
+        if let Some(viewport) = &self.viewport {
+            viewport.set_destination(w, h);
+        } else {
+            self.layer.wl_surface().set_buffer_scale(self.integer);
+        }
+        let (mut pw, mut ph) = (pixels(w, scale), pixels(h, scale));
+        // A fullscreen logical width may be rounded before scaling, e.g.
+        // 1706 * 1.5 = 2559 on a 2560-wide output. Avoid another filtering pass.
+        if self.viewport.is_some()
+            && !scale.is_multiple_of(120)
+            && let Some(info) = self.output.as_ref().and_then(|o| self.output_state.info(o))
+            && let Some(mode) = info.modes.iter().find(|m| m.current)
+        {
+            let (x, y) = mode.dimensions;
+            for (mw, mh) in [(x, y), (y, x)] {
+                if (mw - pw).abs() <= 1 && (mh - ph).abs() <= 1 {
+                    (pw, ph) = (mw, mh);
+                    break;
+                }
+            }
+        }
+        let size = (pw as f32, ph as f32);
+        if (self.app.w, self.app.h) != size {
+            (self.app.w, self.app.h) = size;
+            self.app.dirty = true;
+            self.app.menu.dirty = true;
+            self.redraw = true;
+        }
+    }
     pub fn create(
         globals: &wayland_client::globals::GlobalList,
         qh: &QueueHandle<Self>,
@@ -57,6 +127,16 @@ impl Window {
             anyhow::anyhow!("Wayland compositor must support wlr-layer-shell · {e}")
         })?;
         let surface = compositor.create_surface(qh);
+        let viewport = if let (Ok(v), Ok(f)) = (
+            globals.bind::<WpViewporter, _, _>(qh, 1..=1, ()),
+            globals.bind::<WpFractionalScaleManagerV1, _, _>(qh, 1..=1, ()),
+        ) {
+            let viewport = v.get_viewport(&surface, qh, ());
+            f.get_fractional_scale(&surface, qh, ());
+            Some(viewport)
+        } else {
+            None
+        };
         if bench {
             let empty = smithay_client_toolkit::compositor::Region::new(&compositor)?;
             surface.set_input_region(Some(empty.wl_region()));
@@ -78,6 +158,11 @@ impl Window {
         layer.set_size(0, 0);
         layer.commit();
         Ok(Self {
+            output: None,
+            logical: (0, 0),
+            integer: 1,
+            preferred: None,
+            viewport,
             cursor: CursorShapeManager::bind(globals, qh).ok(),
             shape: None,
             registry_state: RegistryState::new(globals),
@@ -99,8 +184,10 @@ impl CompositorHandler for Window {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _surface: &wl_surface::WlSurface,
-        _new_factor: i32,
+        new_factor: i32,
     ) {
+        self.integer = new_factor.max(1);
+        self.update_size();
     }
 
     fn transform_changed(
@@ -127,8 +214,10 @@ impl CompositorHandler for Window {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        output: &wl_output::WlOutput,
     ) {
+        self.output = Some(output.clone());
+        self.update_size();
     }
 
     fn surface_leave(
@@ -136,8 +225,11 @@ impl CompositorHandler for Window {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _surface: &wl_surface::WlSurface,
-        _output: &wl_output::WlOutput,
+        output: &wl_output::WlOutput,
     ) {
+        if self.output.as_ref() == Some(output) {
+            self.output = None;
+        }
     }
 }
 
@@ -158,8 +250,11 @@ impl OutputHandler for Window {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _output: wl_output::WlOutput,
+        output: wl_output::WlOutput,
     ) {
+        if self.output.as_ref() == Some(&output) {
+            self.update_size();
+        }
     }
 
     fn output_destroyed(
@@ -186,8 +281,8 @@ impl LayerShellHandler for Window {
     ) {
         let (w, h) = configure.new_size;
         if w > 0 && h > 0 {
-            self.app.w = w as f32;
-            self.app.h = h as f32;
+            self.logical = (w as i32, h as i32);
+            self.update_size();
             self.ready = true;
             self.redraw = true;
         }
@@ -345,7 +440,10 @@ impl PointerHandler for Window {
             if &event.surface != self.layer.wl_surface() {
                 continue;
             }
-            let (x, y) = (event.position.0 as f32, event.position.1 as f32);
+            let (x, y) = (
+                event.position.0 as f32 * self.app.w / self.logical.0.max(1) as f32,
+                event.position.1 as f32 * self.app.h / self.logical.1.max(1) as f32,
+            );
             self.redraw = true;
             match event.kind {
                 Enter { serial } => {
@@ -401,4 +499,12 @@ impl ProvidesRegistryState for Window {
         &mut self.registry_state
     }
     registry_handlers![OutputState, SeatState];
+}
+
+#[test]
+fn scaled_buffer_rounds_to_nearest_pixel() {
+    assert_eq!(pixels(1536, 150), 1920);
+    assert_eq!(pixels(1280, 180), 1920);
+    assert_eq!(pixels(1920, 240), 3840);
+    assert_eq!(pixels(1707, 180), 2561);
 }
