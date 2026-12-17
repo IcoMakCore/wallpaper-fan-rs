@@ -1,0 +1,9 @@
+The layouts and animation equations are ported from dhrruvsharma/shell,
+quickshell/modules/wallpaper at 1af487d352eb46c2fe4e1c16ab97c126d8176404,
+and the local Noctalia adaptations of qs-wallpaperpicker (GPL v3).
+https://github.com/dhrruvsharma/shell
+https://github.com/dhrruvsharma/qs-wallpaperpicker
+
+Wayland event handling derives from the MIT-licensed smithay-client-toolkit
+0.20 simple_layer example, copyright 2018 Victor Berger. See LICENSE-SCTK.
+No wallpapers or fonts are embedded.
