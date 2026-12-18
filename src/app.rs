@@ -34,6 +34,7 @@ pub struct App {
     pub settings: bool,
     pub menu: crate::menu::Menu,
     pub command: String,
+    pub detected_backend: Option<&'static str>,
     pub ctrl: bool,
     pub hub: [f32; 2],
     pub w: f32,
@@ -126,8 +127,10 @@ impl App {
             ctrl: false,
             command: cfg["wallpaperCommand"]
                 .as_str()
+                .filter(|s| !s.is_empty())
                 .unwrap_or(crate::menu::DEFAULT_COMMAND)
                 .into(),
+            detected_backend: None,
             hub: [
                 cfg["wallpaperFanHubX"].as_f64().unwrap_or(0.97) as f32,
                 cfg["wallpaperFanHubY"].as_f64().unwrap_or(0.42) as f32,
@@ -341,6 +344,7 @@ impl App {
             return;
         }
         let profile = Profile::detect();
+        self.detected_backend = crate::backend::detect_backend().map(|b| b.name());
         match scan(&self.dir, &profile) {
             Ok(mut items) => {
                 let old = self.item().map(|i| i.path.clone());
@@ -392,14 +396,6 @@ impl App {
             .is_some_and(|i| i.state.invalid() || i.state == State::Unavailable)
         {
             self.set_peek(false);
-            self.dirty = true;
-            return;
-        }
-        if !self.dry_run
-            && self.colors.profile.local
-            && self.command == crate::menu::DEFAULT_COMMAND
-        {
-            self.message = "Start Noctalia and press F5 or set a command in Settings".into();
             self.dirty = true;
             return;
         }
@@ -464,7 +460,10 @@ impl App {
             if !self.applied
                 && self.applying.is_none()
                 && (!grow
-                    || if self.command == crate::menu::DEFAULT_COMMAND {
+                    || if !self.colors.profile.local
+                        && (self.command == crate::menu::DEFAULT_COMMAND
+                            || self.command == "noctalia msg wallpaper-set {}")
+                    {
                         self.animated(self.start) >= 0.38
                     } else {
                         t >= if deck { 1.25 } else { 0.62 }
@@ -994,6 +993,7 @@ mod backend_test {
                 r#"#!/bin/sh
 [ "$1" = msg ] || exit 1
 case $2 in
+    theme-mode-get) echo dark ;;
     config-get)
         if [ "$3" = wallpaper.transition_duration ]; then : > "$HOME/queried"; fi
         echo 2300.0 ;;
@@ -1119,7 +1119,40 @@ printf '%s' "$1" > "$HOME/custom"
         assert!(local.favorites.contains(&item.path));
         assert_eq!(settings("favorites.json")["favorites"][0], json!(item.path));
         local.action(Action::Set);
+        for _ in 0..100 {
+            local.tick();
+            if !local.message.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(local.choosing.is_none() && local.message.contains("Settings"));
+        // Auto-detect an independent X11/Wayland backend (e.g. feh) without manual config.
+        let feh = home().join("feh");
+        fs::write(
+            &feh,
+            r#"#!/bin/sh
+printf '%s' "$2" > "$HOME/feh-chosen"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&feh, fs::Permissions::from_mode(0o700)).unwrap();
+        local.message.clear();
+        local.active = None;
+        local.action(Action::Set);
+        for _ in 0..100 {
+            local.tick();
+            if local.active == Some(0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(local.active, Some(0));
+        assert_eq!(
+            fs::read_to_string(home().join("feh-chosen")).unwrap(),
+            item.path.to_string_lossy()
+        );
+        fs::remove_file(&feh).unwrap();
         assert!(
             crate::menu::apply(item.clone(), "missing-tool {}")
                 .unwrap_err()
@@ -1127,6 +1160,7 @@ printf '%s' "$1" > "$HOME/custom"
                 .contains("missing-tool")
         );
         local.command = "set-image {}".into();
+        local.active = None;
         local.action(Action::Set);
         for _ in 0..100 {
             local.tick();

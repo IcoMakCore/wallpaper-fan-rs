@@ -4,7 +4,14 @@ use glow::{self as gl, HasContext};
 use khronos_egl as egl;
 use wayland_client::{Connection, Proxy, protocol::wl_surface::WlSurface};
 use wayland_egl::WlEglSurface;
+
 pub type Tex = gl::NativeTexture;
+
+enum NativeWindow {
+    Wayland(WlEglSurface),
+    X11,
+}
+
 pub struct Gpu {
     gl: gl::Context,
     uniforms: Vec<Option<gl::NativeUniformLocation>>,
@@ -12,27 +19,117 @@ pub struct Gpu {
     display: egl::Display,
     surface: egl::Surface,
     ctx: egl::Context,
-    window: WlEglSurface,
+    window: NativeWindow,
     screen: Option<gl::NativeUniformLocation>,
     pub white: Tex,
 }
+
 pub fn rgb(n: u32) -> [f32; 3] {
     let [_, r, g, b] = n.to_be_bytes();
     [r as f32 / 255., g as f32 / 255., b as f32 / 255.]
 }
+
 impl Gpu {
-    pub fn new(conn: &Connection, s: &WlSurface, w: i32, h: i32) -> Result<Self> {
+    pub fn new_wayland(conn: &Connection, s: &WlSurface, w: i32, h: i32) -> Result<Self> {
         let window = WlEglSurface::new(s.id(), w, h)?;
-        // The Wayland display and native window outlive the EGL context. All GL work stays on this thread.
+        let egl = egl::Instance::new(egl::Static);
+        let display = unsafe {
+            egl.get_display(conn.backend().display_ptr().cast())
+                .ok_or_else(|| anyhow!("EGL Wayland display"))?
+        };
+        let native = window.ptr().cast_mut();
+        Self::init(
+            egl,
+            display,
+            native,
+            NativeWindow::Wayland(window),
+            None,
+            w,
+            h,
+            0,
+        )
+    }
+
+    pub fn new_x11(
+        dpy: *mut libc::c_void,
+        xwin: libc::c_ulong,
+        visual_id: u32,
+        w: i32,
+        h: i32,
+    ) -> Result<Self> {
+        let egl = egl::Instance::new(egl::Static);
+        let display = unsafe {
+            // Prefer explicit EGL_PLATFORM_X11_KHR (0x31D5) so XWayland sessions never pick Wayland EGL.
+            type GetPlatformDisplay =
+                unsafe extern "C" fn(u32, *mut libc::c_void, *const isize) -> *mut libc::c_void;
+            const EGL_PLATFORM_X11_KHR: u32 = 0x31D5;
+            let raw = egl
+                .get_proc_address("eglGetPlatformDisplayEXT")
+                .or_else(|| egl.get_proc_address("eglGetPlatformDisplay"))
+                .map(|p| {
+                    let f: GetPlatformDisplay = std::mem::transmute(p);
+                    f(EGL_PLATFORM_X11_KHR, dpy, std::ptr::null())
+                })
+                .filter(|p| !p.is_null());
+            if let Some(ptr) = raw {
+                egl::Display::from_ptr(ptr)
+            } else {
+                egl.get_display(dpy)
+                    .ok_or_else(|| anyhow!("EGL X11 display"))?
+            }
+        };
+        Self::init(
+            egl,
+            display,
+            xwin as egl::NativeWindowType,
+            NativeWindow::X11,
+            (visual_id != 0).then_some(visual_id as i32),
+            w,
+            h,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init(
+        egl: egl::Instance<egl::Static>,
+        display: egl::Display,
+        native_window: egl::NativeWindowType,
+        window: NativeWindow,
+        visual_id: Option<i32>,
+        w: i32,
+        h: i32,
+        swap_interval: i32,
+    ) -> Result<Self> {
+        // The native display and window outlive the EGL context. All GL work stays on this thread.
         unsafe {
-            let egl = egl::Instance::new(egl::Static);
-            let display = egl
-                .get_display(conn.backend().display_ptr().cast())
-                .ok_or_else(|| anyhow!("EGL display"))?;
             egl.initialize(display)?;
             egl.bind_api(egl::OPENGL_ES_API)?;
-            let config = egl
-                .choose_first_config(
+            let mut config = None;
+            if let Some(vid) = visual_id {
+                config = egl.choose_first_config(
+                    display,
+                    &[
+                        egl::SURFACE_TYPE,
+                        egl::WINDOW_BIT,
+                        egl::RENDERABLE_TYPE,
+                        egl::OPENGL_ES3_BIT,
+                        egl::NATIVE_VISUAL_ID,
+                        vid,
+                        egl::RED_SIZE,
+                        8,
+                        egl::GREEN_SIZE,
+                        8,
+                        egl::BLUE_SIZE,
+                        8,
+                        egl::ALPHA_SIZE,
+                        8,
+                        egl::NONE,
+                    ],
+                )?;
+            }
+            if config.is_none() {
+                config = egl.choose_first_config(
                     display,
                     &[
                         egl::SURFACE_TYPE,
@@ -49,18 +146,18 @@ impl Gpu {
                         8,
                         egl::NONE,
                     ],
-                )?
-                .ok_or_else(|| anyhow!("EGL config"))?;
+                )?;
+            }
+            let config = config.ok_or_else(|| anyhow!("EGL config"))?;
             let ctx = egl.create_context(
                 display,
                 config,
                 None,
                 &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE],
             )?;
-            let surface =
-                egl.create_window_surface(display, config, window.ptr().cast_mut(), None)?;
+            let surface = egl.create_window_surface(display, config, native_window, None)?;
             egl.make_current(display, Some(surface), Some(surface), Some(ctx))?;
-            egl.swap_interval(display, 0)?;
+            let _ = egl.swap_interval(display, swap_interval);
             let gl = gl::Context::from_loader_function(|s| {
                 egl.get_proc_address(s)
                     .map_or(std::ptr::null(), |p| p as *const _)
@@ -115,12 +212,13 @@ impl Gpu {
                 &Pixels {
                     w: 1,
                     h: 1,
-                    data: gdk_pixbuf::glib::Bytes::from_static(&[36, 40, 47, 255]),
+                    data: vec![36, 40, 47, 255],
                 },
             );
             Ok(gpu)
         }
     }
+
     pub fn upload(&self, t: Tex, p: &Pixels) {
         let (format, channels) = (gl::RGBA, 4);
         let row = p.w as usize * channels;
@@ -150,28 +248,35 @@ impl Gpu {
             );
         }
     }
+
     pub fn tex(&self, p: &Pixels) -> Tex {
         let t = unsafe { self.gl.create_texture().unwrap() };
         self.upload(t, p);
         t
     }
+
     pub fn free(&self, t: Tex) {
         unsafe { self.gl.delete_texture(t) }
     }
+
     pub fn clear(&self, alpha: f32) {
         unsafe {
             self.gl.clear_color(0., 0., 0., alpha);
             self.gl.clear(gl::COLOR_BUFFER_BIT)
         }
     }
+
     pub fn resize(&self, w: i32, h: i32) {
-        self.window.resize(w, h, 0, 0);
+        if let NativeWindow::Wayland(ref win) = self.window {
+            win.resize(w, h, 0, 0);
+        }
         unsafe {
             self.gl.viewport(0, 0, w, h);
             self.gl
                 .uniform_2_f32(self.screen.as_ref(), w as f32, h as f32);
         }
     }
+
     pub fn draw(&self, img: Tex, label: Option<Tex>, args: [[f32; 4]; 5]) {
         unsafe {
             let g = &self.gl;
@@ -185,10 +290,12 @@ impl Gpu {
             g.draw_arrays(gl::TRIANGLE_STRIP, 0, 4);
         }
     }
+
     pub fn swap(&self) -> Result<()> {
         self.egl.swap_buffers(self.display, self.surface)?;
         Ok(())
     }
+
     // Benchmark only. Read the actual composited alpha before EGL swaps the buffers.
     pub fn sample_alpha(&self, x: i32, y: i32) -> u8 {
         let mut pixel = [0; 4];
@@ -205,6 +312,7 @@ impl Gpu {
         }
         pixel[3]
     }
+
     pub fn capture(&self, w: i32, h: i32, path: &str) -> Result<()> {
         let mut data = vec![0; (w * h * 4) as usize];
         unsafe {
@@ -235,6 +343,7 @@ impl Gpu {
         Ok(())
     }
 }
+
 impl Drop for Gpu {
     fn drop(&mut self) {
         let e = &self.egl;

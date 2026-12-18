@@ -57,6 +57,12 @@ fn query(args: &[&str]) -> Option<String> {
 }
 impl Profile {
     pub fn detect() -> Self {
+        if !crate::backend::has_tool("noctalia") {
+            return Self {
+                local: true,
+                ..Self::default()
+            };
+        }
         std::thread::scope(|s| {
             let scheme = s.spawn(|| query(&["color-scheme-get"]));
             let mode = s.spawn(|| query(&["theme-mode-get"]));
@@ -114,7 +120,7 @@ impl Profile {
             {
                 self.store(item, &data);
             } else {
-                item.state = State::Invalid("Cannot decode · check GdkPixbuf codecs and sandbox");
+                item.state = State::Invalid("Cannot decode image");
             }
             return;
         }
@@ -147,7 +153,10 @@ impl Profile {
             item.state = State::Unavailable;
             return;
         };
-        if let Some((_, w, h)) = gdk_pixbuf::Pixbuf::file_info(path) {
+        if let Ok((w, h)) = image::ImageReader::open(path)
+            .and_then(|r| r.with_guessed_format())
+            .and_then(|r| r.into_dimensions().map_err(std::io::Error::other))
+        {
             data["width"] = w.into();
             data["height"] = h.into();
         }
@@ -174,21 +183,23 @@ impl Profile {
 /// Sample the original without retaining a full-size texture. Group similar
 /// pixels into RGB bins so JPEG noise does not split a dominant colour.
 fn local_palette(path: &std::path::Path) -> Option<Value> {
-    use gdk_pixbuf::Pixbuf;
-    let pix = Pixbuf::from_file_at_scale(path, 96, 96, true).ok()?;
-    let channels = pix.n_channels() as usize;
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let img = reader.decode().ok()?;
+    let (w, h) = (img.width(), img.height());
+    let small = img.thumbnail(96, 96).into_rgba8();
     let mut bins = [[0u32; 4]; 512];
-    for row in pix.read_pixel_bytes().chunks(pix.rowstride() as usize) {
-        for p in row.chunks_exact(channels).take(pix.width() as usize) {
-            if channels == 4 && p[3] < 128 {
-                continue;
-            }
-            let bin = &mut bins
-                [(p[0] as usize >> 5) * 64 + (p[1] as usize >> 5) * 8 + (p[2] as usize >> 5)];
-            bin[0] += 1;
-            for k in 0..3 {
-                bin[k + 1] += p[k] as u32;
-            }
+    for p in small.pixels() {
+        if p[3] < 128 {
+            continue;
+        }
+        let bin =
+            &mut bins[(p[0] as usize >> 5) * 64 + (p[1] as usize >> 5) * 8 + (p[2] as usize >> 5)];
+        bin[0] += 1;
+        for k in 0..3 {
+            bin[k + 1] += p[k] as u32;
         }
     }
     let [n, r, g, b] = bins.into_iter().max_by_key(|v| v[0])?;
@@ -198,19 +209,22 @@ fn local_palette(path: &std::path::Path) -> Option<Value> {
         format!("#{r:02x}{g:02x}{b:02x}")
     };
     let [r, g, b] = source;
-    let mut data = serde_json::json!({
-        "source_color":format!("#{r:02x}{g:02x}{b:02x}"),
-        "primary":tint(source,160), "secondary":tint([g,b,r],150),
-        "tertiary":tint([b,r,g],155), "primary_container":tint(source,18),
-        "surface":tint(source.map(|c|c/5),14), "error":"#ffb4ab",
-        "on_surface":"#fafafa", "on_primary":"#101010", "on_secondary":"#101010",
-        "on_tertiary":"#101010", "on_primary_container":"#ffffff"
-    });
-    if let Some((_, w, h)) = Pixbuf::file_info(path) {
-        data["width"] = w.into();
-        data["height"] = h.into();
-    }
-    Some(data)
+    Some(serde_json::json!({
+        "source_color": format!("#{r:02x}{g:02x}{b:02x}"),
+        "primary": tint(source, 160),
+        "secondary": tint([g, b, r], 150),
+        "tertiary": tint([b, r, g], 155),
+        "primary_container": tint(source, 18),
+        "surface": tint(source.map(|c| c / 5), 14),
+        "error": "#ffb4ab",
+        "on_surface": "#fafafa",
+        "on_primary": "#101010",
+        "on_secondary": "#101010",
+        "on_tertiary": "#101010",
+        "on_primary_container": "#ffffff",
+        "width": w,
+        "height": h
+    }))
 }
 
 fn apply(i: &mut Item, v: &Value) -> bool {
@@ -292,6 +306,9 @@ impl Queue {
     // A settings change may simply be a wallpaper switch. Only invalidate
     // colors when the actual scheme or appearance changes.
     pub fn refresh(&mut self, items: &mut [Item]) -> bool {
+        if self.profile.local && !crate::backend::has_tool("noctalia") {
+            return false;
+        }
         if let Some(rx) = &self.changed
             && let Ok(profile) = rx.try_recv()
         {

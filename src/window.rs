@@ -1,8 +1,8 @@
-// Wayland glue adapted from SCTK simple_layer, MIT, see LICENSE-SCTK.
+// Wayland glue adapted from SCTK simple_layer / simple_window, MIT, see LICENSE-SCTK.
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
-    delegate_registry, delegate_seat,
+    delegate_registry, delegate_seat, delegate_xdg_shell, delegate_xdg_window,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
@@ -16,6 +16,10 @@ use smithay_client_toolkit::{
         wlr_layer::{
             Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
             LayerSurfaceConfigure,
+        },
+        xdg::{
+            XdgShell,
+            window::{Window as XdgWindow, WindowConfigure, WindowDecorations, WindowHandler},
         },
     },
 };
@@ -38,6 +42,7 @@ use smithay_client_toolkit::{
     },
     seat::pointer::cursor_shape::CursorShapeManager,
 };
+
 wayland_client::delegate_noop!(Window: ignore WpViewporter);
 wayland_client::delegate_noop!(Window: ignore WpViewport);
 wayland_client::delegate_noop!(Window: ignore WpFractionalScaleManagerV1);
@@ -46,6 +51,7 @@ wayland_client::delegate_noop!(Window: ignore WpFractionalScaleManagerV1);
 fn pixels(logical: i32, scale: u32) -> i32 {
     ((logical as i64 * scale as i64 + 60) / 120).max(1) as i32
 }
+
 impl wayland_client::Dispatch<WpFractionalScaleV1, ()> for Window {
     fn event(
         state: &mut Self,
@@ -61,6 +67,21 @@ impl wayland_client::Dispatch<WpFractionalScaleV1, ()> for Window {
         }
     }
 }
+
+pub enum ShellSurface {
+    Layer(LayerSurface),
+    Xdg(XdgWindow),
+}
+
+impl ShellSurface {
+    pub fn wl_surface(&self) -> &wl_surface::WlSurface {
+        match self {
+            Self::Layer(l) => l.wl_surface(),
+            Self::Xdg(x) => x.wl_surface(),
+        }
+    }
+}
+
 pub struct Window {
     output: Option<wl_output::WlOutput>,
     viewport: Option<WpViewport>,
@@ -70,7 +91,7 @@ pub struct Window {
     pub registry_state: RegistryState,
     pub seat_state: SeatState,
     pub output_state: OutputState,
-    pub layer: LayerSurface,
+    pub surface: ShellSurface,
     pub keyboard: Option<wl_keyboard::WlKeyboard>,
     cursor: Option<CursorShapeManager>,
     shape: Option<WpCursorShapeDeviceV1>,
@@ -80,7 +101,40 @@ pub struct Window {
     pub redraw: bool,
     pub app: App,
 }
+
 impl Window {
+    pub fn wl_surface(&self) -> &wl_surface::WlSurface {
+        self.surface.wl_surface()
+    }
+
+    fn fallback_logical_size(&self) -> (i32, i32) {
+        if let Some(info) = self
+            .output
+            .as_ref()
+            .and_then(|o| self.output_state.info(o))
+            .or_else(|| {
+                self.output_state
+                    .outputs()
+                    .find_map(|o| self.output_state.info(&o))
+            })
+        {
+            if let Some((w, h)) = info.logical_size
+                && w > 0
+                && h > 0
+            {
+                return (w, h);
+            }
+            if let Some(mode) = info.modes.iter().find(|m| m.current)
+                && mode.dimensions.0 > 0
+                && mode.dimensions.1 > 0
+            {
+                let s = info.scale_factor.max(1);
+                return (mode.dimensions.0 / s, mode.dimensions.1 / s);
+            }
+        }
+        (1280, 720)
+    }
+
     fn update_size(&mut self) {
         let (w, h) = self.logical;
         if w == 0 || h == 0 {
@@ -90,7 +144,7 @@ impl Window {
         if let Some(viewport) = &self.viewport {
             viewport.set_destination(w, h);
         } else {
-            self.layer.wl_surface().set_buffer_scale(self.integer);
+            self.surface.wl_surface().set_buffer_scale(self.integer);
         }
         let (mut pw, mut ph) = (pixels(w, scale), pixels(h, scale));
         // A fullscreen logical width may be rounded before scaling, e.g.
@@ -116,16 +170,15 @@ impl Window {
             self.redraw = true;
         }
     }
+
     pub fn create(
         globals: &wayland_client::globals::GlobalList,
         qh: &QueueHandle<Self>,
         app: App,
         bench: bool,
+        force_xdg: bool,
     ) -> anyhow::Result<Self> {
         let compositor = CompositorState::bind(globals, qh)?;
-        let shell = LayerShell::bind(globals, qh).map_err(|e| {
-            anyhow::anyhow!("Wayland compositor must support wlr-layer-shell · {e}")
-        })?;
         let surface = compositor.create_surface(qh);
         let viewport = if let (Ok(v), Ok(f)) = (
             globals.bind::<WpViewporter, _, _>(qh, 1..=1, ()),
@@ -141,22 +194,39 @@ impl Window {
             let empty = smithay_client_toolkit::compositor::Region::new(&compositor)?;
             surface.set_input_region(Some(empty.wl_region()));
         }
-        let layer = shell.create_layer_surface(
-            qh,
-            surface,
-            if bench { Layer::Bottom } else { Layer::Overlay },
-            Some("wallpaper-fan-rs"),
-            None,
-        );
-        layer.set_anchor(Anchor::all());
-        layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(if bench {
-            KeyboardInteractivity::None
+        let shell_surface = if !force_xdg && let Ok(shell) = LayerShell::bind(globals, qh) {
+            let layer = shell.create_layer_surface(
+                qh,
+                surface,
+                if bench { Layer::Bottom } else { Layer::Overlay },
+                Some("wallpaper-fan-rs"),
+                None,
+            );
+            layer.set_anchor(Anchor::all());
+            layer.set_exclusive_zone(-1);
+            layer.set_keyboard_interactivity(if bench {
+                KeyboardInteractivity::None
+            } else {
+                KeyboardInteractivity::Exclusive
+            });
+            layer.set_size(0, 0);
+            layer.commit();
+            ShellSurface::Layer(layer)
         } else {
-            KeyboardInteractivity::Exclusive
-        });
-        layer.set_size(0, 0);
-        layer.commit();
+            let xdg_shell = XdgShell::bind(globals, qh).map_err(|e| {
+                anyhow::anyhow!(
+                    "Wayland compositor supports neither wlr-layer-shell nor xdg-shell · {e}"
+                )
+            })?;
+            let xdg = xdg_shell.create_window(surface, WindowDecorations::None, qh);
+            xdg.set_title("Wallpaper Fan");
+            xdg.set_app_id("wallpaper-fan-rs");
+            if !bench {
+                xdg.set_fullscreen(None);
+            }
+            xdg.commit();
+            ShellSurface::Xdg(xdg)
+        };
         Ok(Self {
             output: None,
             logical: (0, 0),
@@ -168,7 +238,7 @@ impl Window {
             registry_state: RegistryState::new(globals),
             seat_state: SeatState::new(globals, qh),
             output_state: OutputState::new(globals, qh),
-            layer,
+            surface: shell_surface,
             keyboard: None,
             pointer: None,
             exit: false,
@@ -178,6 +248,7 @@ impl Window {
         })
     }
 }
+
 impl CompositorHandler for Window {
     fn scale_factor_changed(
         &mut self,
@@ -290,6 +361,33 @@ impl LayerShellHandler for Window {
     }
 }
 
+impl WindowHandler for Window {
+    fn request_close(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _window: &XdgWindow) {
+        self.exit = true;
+    }
+
+    fn configure(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _window: &XdgWindow,
+        configure: WindowConfigure,
+        _serial: u32,
+    ) {
+        let (w, h) = match configure.new_size {
+            (Some(w), Some(h)) => (w.get() as i32, h.get() as i32),
+            _ if self.logical.0 > 0 && self.logical.1 > 0 => self.logical,
+            _ => self.fallback_logical_size(),
+        };
+        if w > 0 && h > 0 {
+            self.logical = (w, h);
+            self.update_size();
+            self.ready = true;
+            self.redraw = true;
+        }
+    }
+}
+
 impl SeatHandler for Window {
     fn seat_state(&mut self) -> &mut SeatState {
         &mut self.seat_state
@@ -358,7 +456,7 @@ impl KeyboardHandler for Window {
         _: &[u32],
         keysyms: &[Keysym],
     ) {
-        if self.layer.wl_surface() == surface {
+        if self.surface.wl_surface() == surface {
             let _ = keysyms;
         }
     }
@@ -371,7 +469,7 @@ impl KeyboardHandler for Window {
         surface: &wl_surface::WlSurface,
         _: u32,
     ) {
-        if self.layer.wl_surface() == surface {
+        if self.surface.wl_surface() == surface {
             self.app.release(Keysym::space);
         }
     }
@@ -437,7 +535,7 @@ impl PointerHandler for Window {
         use PointerEventKind::*;
         for event in events {
             // Ignore events for other surfaces
-            if &event.surface != self.layer.wl_surface() {
+            if &event.surface != self.surface.wl_surface() {
                 continue;
             }
             let (x, y) = (
@@ -483,6 +581,7 @@ impl PointerHandler for Window {
         }
     }
 }
+
 delegate_compositor!(Window);
 delegate_output!(Window);
 
@@ -491,6 +590,8 @@ delegate_keyboard!(Window);
 delegate_pointer!(Window);
 
 delegate_layer!(Window);
+delegate_xdg_shell!(Window);
+delegate_xdg_window!(Window);
 
 delegate_registry!(Window);
 

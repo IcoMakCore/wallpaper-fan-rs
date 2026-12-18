@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym as K};
 use std::{path::PathBuf, process::Command};
 
-pub const DEFAULT_COMMAND: &str = "noctalia msg wallpaper-set {}";
+pub const DEFAULT_COMMAND: &str = crate::backend::AUTO_COMMAND;
 pub const DESIGNS: [Design; 3] = [Design::Deck, Design::Fan, Design::Carousel];
 pub const STYLES: [&str; 3] = ["grow", "transition", "stay"];
 pub const WIDTH: f64 = 460.;
@@ -110,21 +110,19 @@ impl Menu {
                 return;
             }
             K::c | K::C | K::x | K::X if ctrl && self.selected => {
-                match Command::new("wl-copy").arg("--").arg(&self.input).status() {
-                    Ok(status) if status.success() => {
+                match crate::backend::copy_clipboard(&self.input) {
+                    Ok(()) => {
                         if matches!(e.keysym, K::x | K::X) {
                             self.insert("")
                         }
                     }
-                    _ => self.error = "Clipboard unavailable · check wl-clipboard".into(),
+                    Err(e) => self.error = e.to_string(),
                 }
                 return;
             }
-            K::v | K::V if ctrl => match Command::new("wl-paste").arg("--no-newline").output() {
-                Ok(o) if o.status.success() => {
-                    self.insert(String::from_utf8_lossy(&o.stdout).trim_end_matches(['\r', '\n']))
-                }
-                _ => self.error = "Clipboard unavailable · check wl-clipboard".into(),
+            K::v | K::V if ctrl => match crate::backend::paste_clipboard() {
+                Ok(text) => self.insert(&text),
+                Err(e) => self.error = e.to_string(),
             },
             K::BackSpace | K::Delete if self.selected => self.insert(""),
             K::BackSpace => {
@@ -156,20 +154,26 @@ impl Menu {
 }
 
 fn argv(command: &str) -> Result<Vec<String>> {
+    if command == DEFAULT_COMMAND {
+        return Ok(Vec::new());
+    }
     let args = shlex::split(command).context("Unclosed quote")?;
     ensure!(
         !args.is_empty()
             && !args[0].is_empty()
             && args[0] != "{}"
             && args.iter().filter(|s| *s == "{}").count() == 1,
-        "Use one separate {{}} argument for the file"
+        "Use 'auto' or one separate {{}} argument for the file"
     );
     Ok(args)
 }
 pub fn apply(i: Item, command: &str) -> Result<()> {
     ensure!(i.state == State::Ready, "Wallpaper not verified");
     ensure!(i.unchanged(), "File changed or missing · F5 reload");
-    if command == DEFAULT_COMMAND && library::current().as_ref() == Some(&i.path) {
+    if command.is_empty() || command == DEFAULT_COMMAND {
+        return crate::backend::apply_auto(&i.path);
+    }
+    if command == "noctalia msg wallpaper-set {}" && library::current().as_ref() == Some(&i.path) {
         return Ok(());
     }
     let args = argv(command)?;
@@ -189,6 +193,7 @@ pub fn apply(i: Item, command: &str) -> Result<()> {
         "{} failed ({status}) · check command and service",
         args[0]
     );
+    crate::backend::record_current(&i.path);
     Ok(())
 }
 

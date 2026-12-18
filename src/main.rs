@@ -1,4 +1,5 @@
 mod app;
+mod backend;
 mod gpu;
 mod layout;
 mod library;
@@ -7,10 +8,12 @@ mod palette;
 mod render;
 mod ui;
 mod window;
+mod x11;
+
 use anyhow::{Context, Result};
 use library::*;
-use smithay_client_toolkit::shell::WaylandSurface;
 use std::{
+    collections::HashSet,
     env, fs,
     os::{
         fd::{AsFd, AsRawFd},
@@ -20,12 +23,380 @@ use std::{
     time::Instant,
 };
 use wayland_client::{Connection, globals::registry_queue_init};
+
 struct Socket(PathBuf);
 impl Drop for Socket {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
 }
+
+struct BenchLog {
+    launched: Instant,
+    bench: bool,
+    trace: bool,
+    first: bool,
+    loaded: bool,
+    preview: bool,
+    capture: Option<String>,
+}
+
+impl BenchLog {
+    fn new(launched: Instant, bench: bool, trace: bool) -> Self {
+        Self {
+            launched,
+            bench,
+            trace,
+            first: true,
+            loaded: false,
+            preview: false,
+            capture: env::var("FAN_CAPTURE").ok().filter(|_| bench),
+        }
+    }
+
+    fn record_frame(
+        &mut self,
+        a: &app::App,
+        renderer: &render::Renderer,
+        w: i32,
+        h: i32,
+        offset: f32,
+        opacity: f32,
+    ) {
+        if !self.bench {
+            return;
+        }
+        let us = self.launched.elapsed().as_micros();
+        eprintln!("frame {us}");
+        if self.trace {
+            eprintln!("bar {us} {offset} {opacity}");
+            if a.design == layout::Design::Fan
+                && let Some(start) = a.choosing
+                && let Some(card) = a.cards.iter().find(|c| c.i == a.index)
+            {
+                eprintln!(
+                    "fan {} {} {}",
+                    start.elapsed().as_micros(),
+                    card.fan[3],
+                    a.holding()
+                );
+            }
+        }
+        if self.first {
+            eprintln!("buffer {w} {h}");
+            if let Some(i) = a.item() {
+                eprintln!("initial {:?} #{:06x}", i.state, i.accent);
+            }
+            eprintln!("first {us} {} {} {}", a.list.len(), a.index, a.cards.len());
+            self.first = false;
+        }
+        if !self.loaded && renderer.loaded {
+            eprintln!("cards {us}");
+            self.loaded = true;
+        }
+        if !self.preview && renderer.preview {
+            eprintln!("preview {us}");
+            self.preview = true;
+        }
+    }
+}
+
+fn handle_ipc(ipc: &UnixDatagram, app: &mut app::App, blog: &BenchLog) -> bool {
+    let mut got = false;
+    let mut buf = [0; 64];
+    while let Ok(n) = ipc.recv(&mut buf) {
+        match &buf[..n] {
+            b"toggle" | b"close" | b"preview" => app.close(),
+            b"favorite" if blog.bench => app.action(ui::Action::Favorite),
+            b"favorites" if blog.bench => app.action(ui::Action::Mode(1)),
+            b"local" if blog.bench => app.action(ui::Action::Mode(0)),
+            b"sort" if blog.bench => app.action(ui::Action::Sort((app.sort + 1) % 3)),
+            b"grow" if blog.bench => app.action(ui::Action::Set),
+            b"reload" if blog.bench => app.reload(),
+            b"step" if blog.bench => app.step(1),
+            b"design" if blog.bench => {
+                app.action(ui::Action::Design);
+                if blog.trace {
+                    eprintln!(
+                        "switch {} {}",
+                        blog.launched.elapsed().as_micros(),
+                        app.design.name()
+                    );
+                }
+            }
+            b"peek" if blog.bench => app.action(ui::Action::Peek),
+            b"settings" if blog.bench => app.action(ui::Action::Settings),
+            _ => {}
+        }
+        got = true;
+    }
+    got
+}
+
+fn initial_jobs(a: &app::App) -> (HashSet<Key>, Vec<(Key, Item)>) {
+    let mut loading = HashSet::new();
+    let mut jobs = vec![];
+    for offset in (0..=7).rev() {
+        for j in [a.index.checked_sub(offset), Some(a.index + offset)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(&id) = a.list.get(j)
+                && !a.items[id].state.invalid()
+                && loading.insert((id, false))
+            {
+                jobs.push(((id, false), a.items[id].clone()))
+            }
+        }
+    }
+    if let Some(&id) = a.list.get(a.index)
+        && !a.items[id].state.invalid()
+    {
+        loading.insert((id, true));
+        jobs.push(((id, true), a.items[id].clone()))
+    }
+    (loading, jobs)
+}
+
+fn should_animate(
+    a: &app::App,
+    renderer: &render::Renderer,
+    last_input: Instant,
+    capturing: bool,
+) -> bool {
+    capturing
+        || a.animated(a.start) < 0.80
+        || a.deal() < 1.
+        || a.animated(a.moved) < 0.73
+        || last_input.elapsed().as_millis() < 400
+        || a.animated(last_input) < 0.4
+        || a.choosing.is_some()
+        || a.closing.is_some()
+        || renderer.busy(a)
+}
+
+fn run_wayland(
+    conn: Connection,
+    app: app::App,
+    ipc: &UnixDatagram,
+    mut blog: BenchLog,
+    force_xdg: bool,
+) -> Result<()> {
+    let (globals, mut queue) = registry_queue_init::<window::Window>(&conn)?;
+    let qh = queue.handle();
+    let mut win = window::Window::create(&globals, &qh, app, blog.bench, force_xdg)?;
+    while !win.ready && !win.exit {
+        queue.blocking_dispatch(&mut win)?;
+    }
+    if win.exit {
+        return Ok(());
+    }
+    let (mut w, mut h) = (win.app.w as i32, win.app.h as i32);
+    win.app.hub = layout::track(
+        win.app.hub[0] * win.app.w,
+        win.app.hub[1] * win.app.h,
+        win.app.w,
+        win.app.h,
+        win.app.u(),
+    );
+
+    // Decode centre and neighbours while EGL and the shaders initialise.
+    let (loading, jobs) = initial_jobs(&win.app);
+    let pool = Pool::new(w, h, &jobs);
+    pool.push(jobs);
+    let gpu = gpu::Gpu::new_wayland(&conn, win.wl_surface(), w, h)?;
+    let mut renderer = render::Renderer::new(gpu, &win.app, pool, loading);
+    let mut last_input = Instant::now();
+    win.app.start = last_input;
+
+    loop {
+        let scheduled = win.redraw;
+        win.redraw = false;
+        queue.dispatch_pending(&mut win)?;
+        if handle_ipc(ipc, &mut win.app, &blog) {
+            win.redraw = true;
+        }
+        if win.exit
+            || win
+                .app
+                .closing
+                // A compositor may stop issuing frame callbacks on a hidden output.
+                .is_some_and(|t| t.elapsed().as_secs_f32() > win.app.close_duration() + 0.1)
+            || blog.bench && blog.launched.elapsed().as_secs() > 25
+        {
+            break;
+        }
+        if win.redraw {
+            last_input = Instant::now();
+        }
+        win.redraw |= scheduled;
+        let a = &mut win.app;
+        if (w, h) != (a.w as i32, a.h as i32) {
+            (w, h) = (a.w as i32, a.h as i32);
+            renderer.gpu.resize(w, h);
+            a.generation += 1;
+            a.hub = layout::track(a.hub[0] * a.w, a.hub[1] * a.h, a.w, a.h, a.u());
+            if blog.bench {
+                eprintln!("resize {w} {h}");
+            }
+        }
+        a.tick();
+        let update = renderer.update(a);
+        let animate = should_animate(a, &renderer, last_input, blog.capture.is_some());
+        win.redraw |= update || animate;
+        if win.ready && win.redraw {
+            let close = a.close_opacity();
+            let (offset, opacity) = renderer.draw(a, close);
+            if blog.trace
+                && let Some(at) = a.closing
+            {
+                let alpha = renderer.gpu.sample_alpha(w / 2, h / 2);
+                eprintln!("fade {} {alpha}", at.elapsed().as_micros());
+            }
+            if blog.capture.is_some() && a.start.elapsed().as_millis() > 980 {
+                renderer.gpu.capture(w, h, &blog.capture.take().unwrap())?;
+            }
+            let surf = win.surface.wl_surface();
+            surf.frame(&qh, surf.clone());
+            renderer.gpu.swap()?;
+            if close == 0. {
+                conn.flush()?;
+                break;
+            }
+            win.ready = false;
+            win.redraw = false;
+            blog.record_frame(a, &renderer, w, h, offset, opacity);
+        }
+        conn.flush()?;
+        let Some(read) = queue.prepare_read() else {
+            continue;
+        };
+        let mut fds = [conn.as_fd().as_raw_fd(), ipc.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let timeout = if animate {
+            12
+        } else if a.colors.running > 0 {
+            24
+        } else if blog.bench {
+            100
+        } else {
+            500
+        };
+        // Poll both the Wayland queue and our per-user control socket.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+        if n > 0 && fds[0].revents != 0 {
+            if let Err(e) = read.read() {
+                match e {
+                    wayland_client::backend::WaylandError::Io(ref io)
+                        if io.kind() == std::io::ErrorKind::WouldBlock => {}
+                    _ => return Err(e.into()),
+                }
+            }
+        } else {
+            drop(read);
+        }
+    }
+    Ok(())
+}
+
+fn run_x11(app: app::App, ipc: &UnixDatagram, mut blog: BenchLog) -> Result<()> {
+    let mut win = x11::X11Window::create(app, blog.bench)?;
+    let (mut w, mut h) = (win.app.w as i32, win.app.h as i32);
+    win.app.hub = layout::track(
+        win.app.hub[0] * win.app.w,
+        win.app.hub[1] * win.app.h,
+        win.app.w,
+        win.app.h,
+        win.app.u(),
+    );
+
+    let (loading, jobs) = initial_jobs(&win.app);
+    let pool = Pool::new(w, h, &jobs);
+    pool.push(jobs);
+    let gpu = gpu::Gpu::new_x11(win.display_ptr(), win.window_id(), win.visual_id(), w, h)?;
+    let mut renderer = render::Renderer::new(gpu, &win.app, pool, loading);
+    let x11_fd = win.fd();
+    let mut last_input = Instant::now();
+    win.app.start = last_input;
+
+    loop {
+        let scheduled = win.redraw;
+        win.redraw = false;
+        win.dispatch();
+        if handle_ipc(ipc, &mut win.app, &blog) {
+            win.redraw = true;
+        }
+        if win.exit
+            || win
+                .app
+                .closing
+                .is_some_and(|t| t.elapsed().as_secs_f32() > win.app.close_duration() + 0.1)
+            || blog.bench && blog.launched.elapsed().as_secs() > 25
+        {
+            break;
+        }
+        if win.redraw {
+            last_input = Instant::now();
+        }
+        win.redraw |= scheduled;
+        let a = &mut win.app;
+        if (w, h) != (a.w as i32, a.h as i32) {
+            (w, h) = (a.w as i32, a.h as i32);
+            renderer.gpu.resize(w, h);
+            a.generation += 1;
+            a.hub = layout::track(a.hub[0] * a.w, a.hub[1] * a.h, a.w, a.h, a.u());
+            if blog.bench {
+                eprintln!("resize {w} {h}");
+            }
+        }
+        a.tick();
+        let update = renderer.update(a);
+        let animate = should_animate(a, &renderer, last_input, blog.capture.is_some());
+        win.redraw |= update || animate;
+        if win.redraw {
+            let close = win.app.close_opacity();
+            let (offset, opacity) = renderer.draw(&mut win.app, close);
+            if blog.trace
+                && let Some(at) = win.app.closing
+            {
+                let alpha = renderer.gpu.sample_alpha(w / 2, h / 2);
+                eprintln!("fade {} {alpha}", at.elapsed().as_micros());
+            }
+            if blog.capture.is_some() && win.app.start.elapsed().as_millis() > 980 {
+                renderer.gpu.capture(w, h, &blog.capture.take().unwrap())?;
+            }
+            renderer.gpu.swap()?;
+            win.flush();
+            if close == 0. {
+                break;
+            }
+            win.redraw = false;
+            blog.record_frame(&win.app, &renderer, w, h, offset, opacity);
+        }
+        let mut fds = [x11_fd, ipc.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let timeout = if animate {
+            8
+        } else if win.app.colors.running > 0 {
+            24
+        } else if blog.bench {
+            100
+        } else {
+            500
+        };
+        unsafe {
+            libc::poll(fds.as_mut_ptr(), 2, timeout);
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let launched = Instant::now();
     // Keep thumbnails and test captures private.
@@ -61,11 +432,11 @@ fn main() -> Result<()> {
         ),
         "unknown command"
     );
-    let sockpath = PathBuf::from(if arg == "prepare" {
-        String::new()
+    let sockpath = if arg == "prepare" {
+        PathBuf::new()
     } else {
-        env::var("XDG_RUNTIME_DIR").context("Missing XDG_RUNTIME_DIR · run in a Wayland session")?
-    })
+        backend::runtime_dir()?
+    }
     .join(if bench {
         "wallpaper-fan-rs-test.sock"
     } else if arg == "preview" {
@@ -138,6 +509,7 @@ fn main() -> Result<()> {
         anyhow::ensure!(failed == 0, "some images failed");
         return Ok(());
     }
+
     let ipc = UnixDatagram::bind(&sockpath)?;
     let _guard = Socket(sockpath);
     ipc.set_nonblocking(true)?;
@@ -146,15 +518,12 @@ fn main() -> Result<()> {
         let d = dir.clone();
         move || {
             let profile = palette::Profile::detect();
-            (scan(&d, &profile), profile)
+            let detected = backend::detect_backend().map(|b| b.name());
+            (scan(&d, &profile), profile, detected)
         }
     });
-    let conn = Connection::connect_to_env()
-        .context("Cannot connect to Wayland · check WAYLAND_DISPLAY and the compositor")?;
-    let (globals, mut queue) = registry_queue_init::<window::Window>(&conn)?;
-    let qh = queue.handle();
     ui::fonts();
-    let (items, profile) = files.join().unwrap();
+    let (items, profile, detected) = files.join().unwrap();
     let (items, folder_error) = match items {
         Ok(items) => (items, false),
         Err(e) if std::fs::read_dir(&dir).is_err() => {
@@ -164,6 +533,7 @@ fn main() -> Result<()> {
         Err(e) => return Err(e),
     };
     let mut app = app::App::new(items, cfg, dir, now.join().unwrap(), dry_run, profile);
+    app.detected_backend = detected;
     if folder_error {
         app.toggle_menu();
         app.menu.error = "Cannot open this folder. Choose another folder.".into();
@@ -181,208 +551,40 @@ fn main() -> Result<()> {
             app.target(j)
         }
     }
-    let mut win = window::Window::create(&globals, &qh, app, bench)?;
-    while !win.ready && !win.exit {
-        queue.blocking_dispatch(&mut win)?;
-    }
-    if win.exit {
-        return Ok(());
-    }
-    let (mut w, mut h) = (win.app.w as i32, win.app.h as i32);
-    win.app.hub = layout::track(
-        win.app.hub[0] * win.app.w,
-        win.app.hub[1] * win.app.h,
-        win.app.w,
-        win.app.h,
-        win.app.u(),
-    );
 
-    // Decode centre and neighbours while EGL and the shaders initialise.
-    let mut loading = std::collections::HashSet::new();
-    let mut jobs = vec![];
-    let a = &win.app;
-    for offset in (0..=7).rev() {
-        for j in [a.index.checked_sub(offset), Some(a.index + offset)]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(&id) = a.list.get(j)
-                && !a.items[id].state.invalid()
-                && loading.insert((id, false))
-            {
-                jobs.push(((id, false), a.items[id].clone()))
+    let blog = BenchLog::new(launched, bench, trace);
+    let forced = env::var("FAN_BACKEND").ok();
+    match forced.as_deref() {
+        Some("x11") => run_x11(app, &ipc, blog),
+        Some("wayland-xdg") => {
+            let conn = Connection::connect_to_env()
+                .context("Cannot connect to Wayland · check WAYLAND_DISPLAY")?;
+            run_wayland(conn, app, &ipc, blog, true)
+        }
+        Some("wayland") => {
+            let conn = Connection::connect_to_env()
+                .context("Cannot connect to Wayland · check WAYLAND_DISPLAY")?;
+            run_wayland(conn, app, &ipc, blog, false)
+        }
+        _ => {
+            let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+            let has_x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+            if has_wayland {
+                match Connection::connect_to_env() {
+                    Ok(conn) => run_wayland(conn, app, &ipc, blog, false),
+                    Err(e) if has_x11 => {
+                        eprintln!("Wayland unavailable ({e}), falling back to X11");
+                        run_x11(app, &ipc, blog)
+                    }
+                    Err(e) => Err(e).context("Cannot connect to Wayland · check WAYLAND_DISPLAY"),
+                }
+            } else if has_x11 {
+                run_x11(app, &ipc, blog)
+            } else {
+                Err(anyhow::anyhow!(
+                    "No display server found · set WAYLAND_DISPLAY or DISPLAY"
+                ))
             }
         }
     }
-    if let Some(&id) = a.list.get(a.index)
-        && !a.items[id].state.invalid()
-    {
-        loading.insert((id, true));
-        jobs.push(((id, true), a.items[id].clone()))
-    }
-    let pool = Pool::new(w, h, &jobs);
-    pool.push(jobs);
-    let gpu = gpu::Gpu::new(&conn, win.layer.wl_surface(), w, h)?;
-    let mut renderer = render::Renderer::new(gpu, &win.app, pool, loading);
-    let mut first = true;
-    let mut loaded = false;
-    let mut preview = false;
-    let mut capture = env::var("FAN_CAPTURE").ok().filter(|_| bench);
-    let mut last_input = Instant::now();
-    win.app.start = last_input;
-    loop {
-        let scheduled = win.redraw;
-        win.redraw = false;
-        queue.dispatch_pending(&mut win)?;
-        let mut buf = [0; 64];
-        while let Ok(n) = ipc.recv(&mut buf) {
-            match &buf[..n] {
-                b"toggle" | b"close" | b"preview" => win.app.close(),
-                b"favorite" if bench => win.app.action(ui::Action::Favorite),
-                b"favorites" if bench => win.app.action(ui::Action::Mode(1)),
-                b"local" if bench => win.app.action(ui::Action::Mode(0)),
-                b"sort" if bench => win.app.action(ui::Action::Sort((win.app.sort + 1) % 3)),
-                b"grow" if bench => win.app.action(ui::Action::Set),
-                b"reload" if bench => win.app.reload(),
-                b"step" if bench => win.app.step(1),
-                b"design" if bench => {
-                    win.app.action(ui::Action::Design);
-                    if trace {
-                        eprintln!(
-                            "switch {} {}",
-                            launched.elapsed().as_micros(),
-                            win.app.design.name()
-                        );
-                    }
-                }
-                b"peek" if bench => win.app.action(ui::Action::Peek),
-                b"settings" if bench => win.app.action(ui::Action::Settings),
-                _ => {}
-            }
-            win.redraw = true;
-        }
-        if win.exit
-            || win
-                .app
-                .closing
-                // A compositor may stop issuing frame callbacks on a hidden output.
-                .is_some_and(|t| t.elapsed().as_secs_f32() > win.app.close_duration() + 0.1)
-            || bench && launched.elapsed().as_secs() > 25
-        {
-            break;
-        }
-        if win.redraw {
-            last_input = Instant::now()
-        }
-        win.redraw |= scheduled;
-        let a = &mut win.app;
-        if (w, h) != (a.w as i32, a.h as i32) {
-            (w, h) = (a.w as i32, a.h as i32);
-            renderer.gpu.resize(w, h);
-            a.generation += 1;
-            a.hub = layout::track(a.hub[0] * a.w, a.hub[1] * a.h, a.w, a.h, a.u());
-            if bench {
-                eprintln!("resize {w} {h}");
-            }
-        }
-        a.tick();
-        let update = renderer.update(a);
-        let animate = capture.is_some()
-            || a.animated(a.start) < 0.80
-            || a.deal() < 1.
-            || a.animated(a.moved) < 0.73
-            || last_input.elapsed().as_millis() < 400
-            || a.animated(last_input) < 0.4
-            || a.choosing.is_some()
-            || a.closing.is_some()
-            || renderer.busy(a);
-        win.redraw |= update || animate;
-        if win.ready && win.redraw {
-            let close = a.close_opacity();
-            let (offset, opacity) = renderer.draw(a, close);
-            if trace && let Some(at) = a.closing {
-                let alpha = renderer.gpu.sample_alpha(w / 2, h / 2);
-                eprintln!("fade {} {alpha}", at.elapsed().as_micros());
-            }
-            if capture.is_some() && a.start.elapsed().as_millis() > 980 {
-                renderer.gpu.capture(w, h, &capture.take().unwrap())?
-            }
-            win.layer
-                .wl_surface()
-                .frame(&qh, win.layer.wl_surface().clone());
-            renderer.gpu.swap()?;
-            if close == 0. {
-                conn.flush()?;
-                break;
-            }
-            win.ready = false;
-            win.redraw = false;
-            if bench {
-                let us = launched.elapsed().as_micros();
-                eprintln!("frame {us}");
-                if trace {
-                    eprintln!("bar {us} {offset} {opacity}");
-                    if a.design == layout::Design::Fan
-                        && let Some(start) = a.choosing
-                        && let Some(card) = a.cards.iter().find(|c| c.i == a.index)
-                    {
-                        eprintln!(
-                            "fan {} {} {}",
-                            start.elapsed().as_micros(),
-                            card.fan[3],
-                            a.holding()
-                        );
-                    }
-                }
-                if first {
-                    eprintln!("buffer {w} {h}");
-                    if let Some(i) = a.item() {
-                        eprintln!("initial {:?} #{:06x}", i.state, i.accent);
-                    }
-                    eprintln!("first {us} {} {} {}", a.list.len(), a.index, a.cards.len());
-                    first = false
-                }
-                if !loaded && renderer.loaded {
-                    eprintln!("cards {us}");
-                    loaded = true
-                }
-                if !preview && renderer.preview {
-                    eprintln!("preview {us}");
-                    preview = true
-                }
-            }
-        }
-        conn.flush()?;
-        let Some(read) = queue.prepare_read() else {
-            continue;
-        };
-        let mut fds = [conn.as_fd().as_raw_fd(), ipc.as_raw_fd()].map(|fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        let timeout = if animate {
-            12
-        } else if a.colors.running > 0 {
-            24
-        } else if bench {
-            100
-        } else {
-            500
-        };
-        // Poll both the Wayland queue and our per-user control socket.
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
-        if n > 0 && fds[0].revents != 0 {
-            if let Err(e) = read.read() {
-                match e {
-                    wayland_client::backend::WaylandError::Io(ref io)
-                        if io.kind() == std::io::ErrorKind::WouldBlock => {}
-                    _ => return Err(e.into()),
-                }
-            }
-        } else {
-            drop(read)
-        }
-    }
-    Ok(())
 }

@@ -193,7 +193,7 @@ impl Renderer {
             self.loaded = true
         }
         for id in failed {
-            a.failed(id, "Preview unavailable · check cache and GdkPixbuf codecs");
+            a.failed(id, "Preview unavailable · unreadable image or cache error");
         }
         for id in a.changed_labels.drain(..) {
             if let Some((t, _, _)) = self.labels.remove(&id) {

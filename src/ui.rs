@@ -28,11 +28,7 @@ fn paint(w: i32, h: i32, f: impl FnOnce(&Context)) -> Pixels {
         f(&c);
     }
     let data = s.data().unwrap().to_vec();
-    Pixels {
-        w,
-        h,
-        data: gdk_pixbuf::glib::Bytes::from_owned(data),
-    }
+    Pixels { w, h, data }
 }
 fn color(c: &Context, n: u32, a: f64) {
     let [r, g, b] = rgb(n);
@@ -85,7 +81,7 @@ fn text(c: &Context, x: f64, y: f64, size: f64, s: &str, bold: bool) {
         if s.starts_with(|ch: char| ch as u32 >= 0xe000 && ch as u32 <= 0xffff) {
             "noctalia-tabler-icons"
         } else {
-            "Adwaita Sans"
+            "sans-serif"
         },
         FontSlant::Normal,
         if bold {
@@ -99,7 +95,7 @@ fn text(c: &Context, x: f64, y: f64, size: f64, s: &str, bold: bool) {
     let _ = c.show_text(s);
 }
 fn fit(c: &Context, name: &str, size: f64, width: f64) -> String {
-    c.select_font_face("Adwaita Sans", FontSlant::Normal, FontWeight::Bold);
+    c.select_font_face("sans-serif", FontSlant::Normal, FontWeight::Bold);
     c.set_font_size(size);
     let mut title = name.to_owned();
     if c.text_extents(name).unwrap().x_advance() > width {
@@ -414,9 +410,6 @@ pub fn header(a: &App) -> (Pixels, Vec<Button>) {
             "Check noctalia theme support · F5 retry".to_string()
         } else if a.item().is_some_and(|i| i.state.pending()) {
             "Checking wallpaper and matching colors…".into()
-        } else if a.colors.profile.local && a.command == crate::menu::DEFAULT_COMMAND && !a.dry_run
-        {
-            "Local colours · Set a command in Settings or start Noctalia and press F5".into()
         } else if let Some(warning) = a.colors.profile.warning {
             warning.to_owned()
         } else if a.list.is_empty() {
@@ -425,7 +418,7 @@ pub fn header(a: &App) -> (Pixels, Vec<Button>) {
             "Arrows or wheel browse  ·  Enter set  ·  F favourite  ·  S sort  ·  R random  ·  Space peek  ·  D layout  ·  Tab favourites  ·  Esc close".to_string()
         };
         let hint = hint.chars().take(155).collect::<String>();
-        c.select_font_face("Adwaita Sans", FontSlant::Normal, FontWeight::Normal);
+        c.select_font_face("sans-serif", FontSlant::Normal, FontWeight::Normal);
         c.set_font_size(12.);
         let len = c.text_extents(&hint).unwrap().width();
         let invalid = a
@@ -558,7 +551,7 @@ pub fn hub(a: &App) -> Pixels {
         c.stroke().unwrap();
         let centered = |s: &str, y: f64, size: f64, col, alpha| {
             color(c, col, alpha);
-            c.select_font_face("Adwaita Sans", FontSlant::Normal, FontWeight::Bold);
+            c.select_font_face("sans-serif", FontSlant::Normal, FontWeight::Bold);
             c.set_font_size(size);
             text(
                 c,
@@ -732,7 +725,16 @@ pub fn panel(a: &mut App) -> Pixels {
                     201.,
                     "WALLPAPER COMMAND",
                     a.command.clone(),
-                    "Use {} for the file. Reset restores Noctalia.".into(),
+                    if a.command == crate::menu::DEFAULT_COMMAND {
+                        match a.detected_backend {
+                            Some(name) => {
+                                format!("Auto-detected: {name}. Or enter a command with {{}}.")
+                            }
+                            None => "Auto-detect (no tool found). Enter a command with {}.".into(),
+                        }
+                    } else {
+                        "Use {} for the file. Reset restores auto-detect.".into()
+                    },
                     "\u{eb15}",
                 ),
             ] {
@@ -764,7 +766,7 @@ pub fn panel(a: &mut App) -> Pixels {
                     if id == CommandField {
                         "monospace"
                     } else {
-                        "Adwaita Sans"
+                        "sans-serif"
                     },
                     FontSlant::Normal,
                     FontWeight::Normal,
@@ -837,7 +839,7 @@ pub fn panel(a: &mut App) -> Pixels {
                         button(id, x + 1., y + 4., 136., 32., active);
                     }
                     let col = if active { on_accent } else { fg };
-                    c.select_font_face("Adwaita Sans", FontSlant::Normal, FontWeight::Bold);
+                    c.select_font_face("sans-serif", FontSlant::Normal, FontWeight::Bold);
                     c.set_font_size(11.5);
                     let len = c.text_extents(names[j]).unwrap().x_advance();
                     let start = x + 69. - (len + 20.) / 2.;
@@ -889,7 +891,7 @@ pub fn panel(a: &mut App) -> Pixels {
                         button(id, x + 1., y + 4., 80.8, 32., active);
                     }
                     let name = format!("{speed}×");
-                    c.select_font_face("Adwaita Sans", FontSlant::Normal, FontWeight::Bold);
+                    c.select_font_face("sans-serif", FontSlant::Normal, FontWeight::Bold);
                     c.set_font_size(12.);
                     let len = c.text_extents(&name).unwrap().x_advance();
                     color(c, if active { on_accent } else { fg }, 1.);
@@ -908,7 +910,7 @@ pub fn cursor_at(value: &str, x: f64, mono: bool, u: f64) -> usize {
     let c = Context::new(&s).unwrap();
     c.scale(u, u);
     c.select_font_face(
-        if mono { "monospace" } else { "Adwaita Sans" },
+        if mono { "monospace" } else { "sans-serif" },
         FontSlant::Normal,
         FontWeight::Normal,
     );

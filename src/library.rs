@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use gdk_pixbuf::Pixbuf;
+use image::{ImageFormat, ImageReader, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use serde_json::Value;
 use std::{
     fs,
@@ -43,12 +43,7 @@ pub fn settings(name: &str) -> Value {
     json(config().join(name))
 }
 pub fn current() -> Option<PathBuf> {
-    Command::new("noctalia")
-        .args(["msg", "wallpaper-get"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+    crate::backend::current_wallpaper()
 }
 #[derive(Clone, Debug)]
 pub struct Item {
@@ -129,31 +124,26 @@ impl Item {
         };
         (hue * 10000.) as i32
     }
-    fn thumbnail(&self) -> Result<Pixbuf> {
-        fn checked(path: &Path) -> Result<Pixbuf> {
-            use gdk_pixbuf::{PixbufLoader, prelude::*};
+    fn thumbnail(&self) -> Result<Pixels> {
+        fn checked(path: &Path) -> Result<Pixels> {
             anyhow::ensure!(
                 fs::metadata(path)?.len() <= 8 * 1024 * 1024,
                 "Oversized thumbnail"
             );
             let bytes = fs::read(path)?;
             anyhow::ensure!(bytes.ends_with(&[0xff, 0xd9]), "Incomplete JPEG");
-            let loader = PixbufLoader::with_type("jpeg")?;
-            loader.connect_size_prepared(|loader, w, h| {
-                if (w, h) != (768, 432) {
-                    loader.set_size(1, 1);
-                }
-            });
-            let result = loader.write(&bytes);
-            let closed = loader.close();
-            result?;
-            closed?;
-            let pix = loader.pixbuf().context("Empty JPEG")?;
+            let img = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg)
+                .context("Corrupt thumbnail")?;
             anyhow::ensure!(
-                (pix.width(), pix.height()) == (768, 432),
+                (img.width(), img.height()) == (768, 432),
                 "Wrong thumbnail size"
             );
-            Ok(pix)
+            let rgba = img.into_rgba8();
+            Ok(Pixels {
+                w: rgba.width() as i32,
+                h: rgba.height() as i32,
+                data: rgba.into_raw(),
+            })
         }
         // Serialize cache misses per bucket so two workers never decode it twice.
         static LOCKS: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
@@ -168,7 +158,7 @@ impl Item {
             std::process::id(),
             thread::current().id()
         ));
-        let generate = || -> Result<Pixbuf> {
+        let generate = || -> Result<Pixels> {
             if Command::new("vipsthumbnail")
                 .arg(&self.path)
                 .args(["--size", "768x432", "--smartcrop", "centre", "-o"])
@@ -180,29 +170,26 @@ impl Item {
             {
                 return Ok(pix);
             }
-            let (_, w, h) = Pixbuf::file_info(&self.path)
-                .context("Check GdkPixbuf codecs or install libvips")?;
+            let (w, h) = ImageReader::open(&self.path)?
+                .with_guessed_format()?
+                .into_dimensions()?;
             // Limit the intermediate surface of extreme panoramas.
             anyhow::ensure!(
                 w > 0
                     && h > 0
-                    && i64::from(w) * 432 <= i64::from(h) * 16384
-                    && i64::from(h) * 768 <= i64::from(w) * 16384,
+                    && u64::from(w) * 432 <= u64::from(h) * 16384
+                    && u64::from(h) * 768 <= u64::from(w) * 16384,
                 "Extreme aspect ratio · install libvips"
             );
-            let (tw, th) = if i64::from(w) * 432 > i64::from(h) * 768 {
-                (-1, 432)
-            } else {
-                (768, -1)
-            };
-            let pix = Pixbuf::from_file_at_scale(&self.path, tw, th, true)?;
-            anyhow::ensure!(
-                pix.width() >= 768 && pix.height() >= 432,
-                "Image too small to crop"
-            );
-            let cropped =
-                pix.new_subpixbuf((pix.width() - 768) / 2, (pix.height() - 432) / 2, 768, 432);
-            cropped.savev(&tmp, "jpeg", &[("quality", "85")])?;
+            let img = ImageReader::open(&self.path)?
+                .with_guessed_format()?
+                .decode()?;
+            let cropped = img.resize_to_fill(768, 432, FilterType::Triangle);
+            {
+                let mut file = fs::File::create(&tmp)?;
+                let mut encoder = JpegEncoder::new_with_quality(&mut file, 85);
+                encoder.encode_image(&cropped.to_rgb8())?;
+            }
             checked(&tmp)
         };
         let result = generate().and_then(|pix| {
@@ -215,7 +202,12 @@ impl Item {
         result
     }
     pub fn prepare(&self) -> Result<()> {
-        self.thumbnail().map(|_|()).with_context(||format!("Cannot prepare {} · check cache permissions and GdkPixbuf codecs or install libvips", self.name))
+        self.thumbnail().map(|_| ()).with_context(|| {
+            format!(
+                "Cannot prepare {} · check file and cache permissions",
+                self.name
+            )
+        })
     }
 }
 pub fn scan(dir: &Path, profile: &crate::palette::Profile) -> Result<Vec<Item>> {
@@ -235,26 +227,34 @@ pub fn scan(dir: &Path, profile: &crate::palette::Profile) -> Result<Vec<Item>> 
 pub struct Pixels {
     pub w: i32,
     pub h: i32,
-    pub data: gdk_pixbuf::glib::Bytes,
+    pub data: Vec<u8>,
 }
 pub type Key = (usize, bool);
 pub fn load(i: &Item, full: bool, w: i32, h: i32) -> Result<Pixels> {
-    let pix = if !full {
-        i.thumbnail()?
-    } else {
-        Pixbuf::from_file_at_scale(&i.path, w, h, true).or_else(|_| i.thumbnail())?
-    };
-    // Four-channel textures avoid the driver conversion on NVIDIA.
-    let pix = if pix.has_alpha() {
-        pix
-    } else {
-        pix.add_alpha(false, 0, 0, 0)?
-    };
-    Ok(Pixels {
-        w: pix.width(),
-        h: pix.height(),
-        data: pix.read_pixel_bytes(),
-    })
+    if !full {
+        return i.thumbnail();
+    }
+    let decoded = ImageReader::open(&i.path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r.decode().map_err(anyhow::Error::from));
+    match decoded {
+        Ok(img) => {
+            let (tw, th) = (w.max(1) as u32, h.max(1) as u32);
+            let scaled = if img.width() > tw || img.height() > th {
+                img.resize(tw, th, FilterType::Triangle)
+            } else {
+                img
+            };
+            let rgba = scaled.into_rgba8();
+            Ok(Pixels {
+                w: rgba.width() as i32,
+                h: rgba.height() as i32,
+                data: rgba.into_raw(),
+            })
+        }
+        Err(_) => i.thumbnail(),
+    }
 }
 type Jobs = Arc<(
     Mutex<Vec<(Key, Item)>>,

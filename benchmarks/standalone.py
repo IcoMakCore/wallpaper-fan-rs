@@ -1,6 +1,5 @@
 """Offline regression checks. Requires ImageMagick only for fixture creation."""
 import json
-import shutil
 import subprocess as sp
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,8 +11,6 @@ with TemporaryDirectory() as tmp:
     images.mkdir()
     cache = root / "cache"
     (root / "empty").mkdir()
-    if bwrap := shutil.which("bwrap"):
-        (root / "empty/bwrap").symlink_to(bwrap)
     env = dict(PATH=str(root / "empty"), HOME=tmp, FAN_CACHE_DIR=str(cache))
 
     def prepare(ok=True):

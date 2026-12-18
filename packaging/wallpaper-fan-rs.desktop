@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=Wallpaper Fan Rust
-Comment=Browse local wallpapers on Wayland
+Name=Wallpaper Fan
+Comment=Browse and apply local wallpapers
 Exec=wallpaper-fan-rs toggle
 Icon=preferences-desktop-wallpaper
 Terminal=false
