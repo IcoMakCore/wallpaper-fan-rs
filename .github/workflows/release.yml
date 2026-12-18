@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libegl-dev libxkbcommon-dev \
+            libcairo2-dev libfontconfig1-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Verify checks and tests
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --release
+
+      - name: Build release binary
+        run: cargo build --locked --release
+
+      - name: Package release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          ver="${tag#v}"
+          pkg="wallpaper-fan-rs-${ver}-linux-x86_64"
+          mkdir -p "dist/${pkg}/bin" "dist/${pkg}/packaging"
+          install -m755 target/release/wallpaper-fan-rs "dist/wallpaper-fan-rs"
+          install -m755 target/release/wallpaper-fan-rs "dist/${pkg}/bin/wallpaper-fan-rs"
+          install -m755 install.sh uninstall.sh "dist/${pkg}/"
+          install -m644 packaging/wallpaper-fan-rs.desktop "dist/${pkg}/packaging/"
+          install -m644 LICENSE LICENSE-SCTK NOTICE README.md "dist/${pkg}/"
+          tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+          (cd dist && sha256sum wallpaper-fan-rs "${pkg}.tar.gz" > SHA256SUMS)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          ver="${tag#v}"
+          pkg="wallpaper-fan-rs-${ver}-linux-x86_64"
+          prerelease_flag=""
+          if [[ "${tag}" == *-* ]]; then
+            prerelease_flag="--prerelease"
+          fi
+          gh release create "${tag}" \
+            "dist/wallpaper-fan-rs" \
+            "dist/${pkg}.tar.gz" \
+            "dist/SHA256SUMS" \
+            --title "Wallpaper Fan ${ver}" \
+            ${prerelease_flag} \
+            --generate-notes
