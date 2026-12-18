@@ -30,13 +30,19 @@ pub fn rgb(n: u32) -> [f32; 3] {
 }
 
 impl Gpu {
-    pub fn new_wayland(conn: &Connection, s: &WlSurface, w: i32, h: i32) -> Result<Self> {
-        let window = WlEglSurface::new(s.id(), w, h)?;
+    pub fn init_wayland(conn: &Connection) -> Result<egl::Display> {
         let egl = egl::Instance::new(egl::Static);
         let display = unsafe {
             egl.get_display(conn.backend().display_ptr().cast())
                 .ok_or_else(|| anyhow!("EGL Wayland display"))?
         };
+        egl.initialize(display)?;
+        Ok(display)
+    }
+
+    pub fn new_wayland(display: egl::Display, s: &WlSurface, w: i32, h: i32) -> Result<Self> {
+        let egl = egl::Instance::new(egl::Static);
+        let window = WlEglSurface::new(s.id(), w, h)?;
         let native = window.ptr().cast_mut();
         Self::init(
             egl,
@@ -78,6 +84,7 @@ impl Gpu {
                     .ok_or_else(|| anyhow!("EGL X11 display"))?
             }
         };
+        egl.initialize(display)?;
         Self::init(
             egl,
             display,
@@ -103,7 +110,6 @@ impl Gpu {
     ) -> Result<Self> {
         // The native display and window outlive the EGL context. All GL work stays on this thread.
         unsafe {
-            egl.initialize(display)?;
             egl.bind_api(egl::OPENGL_ES_API)?;
             let mut config = None;
             if let Some(vid) = visual_id {

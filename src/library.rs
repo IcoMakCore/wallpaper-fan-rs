@@ -1,11 +1,10 @@
 use anyhow::{Context, Result};
-use image::{ImageFormat, ImageReader, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use image::imageops::FilterType;
 use serde_json::Value;
 use std::{
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, Mutex, mpsc},
     thread,
 };
@@ -58,6 +57,7 @@ pub struct Item {
     pub on_accent: u32,
     pub error_color: u32,
     pub state: crate::palette::State,
+    pub sample: Option<Arc<std::sync::OnceLock<Value>>>,
     pub bg: u32,
     pub ink: u32,
     pub modified: u64,
@@ -100,6 +100,7 @@ impl Item {
             on_accent: 0x102836,
             error_color: 0xffb4ab,
             state: crate::palette::State::Pending,
+            sample: None,
             bg: 0x1e2229,
             ink: 0xebeff5,
             modified,
@@ -124,7 +125,7 @@ impl Item {
         };
         (hue * 10000.) as i32
     }
-    fn thumbnail(&self) -> Result<Pixels> {
+    pub fn thumbnail(&self) -> Result<Pixels> {
         fn checked(path: &Path) -> Result<Pixels> {
             anyhow::ensure!(
                 fs::metadata(path)?.len() <= 8 * 1024 * 1024,
@@ -132,17 +133,16 @@ impl Item {
             );
             let bytes = fs::read(path)?;
             anyhow::ensure!(bytes.ends_with(&[0xff, 0xd9]), "Incomplete JPEG");
-            let img = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg)
-                .context("Corrupt thumbnail")?;
+            let header = turbojpeg::read_header(&bytes)?;
             anyhow::ensure!(
-                (img.width(), img.height()) == (768, 432),
+                (header.width, header.height) == (768, 432),
                 "Wrong thumbnail size"
             );
-            let rgba = img.into_rgba8();
+            let rgba = turbojpeg::decompress(&bytes, turbojpeg::PixelFormat::RGBA)?;
             Ok(Pixels {
-                w: rgba.width() as i32,
-                h: rgba.height() as i32,
-                data: rgba.into_raw(),
+                w: 768,
+                h: 432,
+                data: rgba.pixels,
             })
         }
         // Serialize cache misses per bucket so two workers never decode it twice.
@@ -150,7 +150,24 @@ impl Item {
         let mut hash = DefaultHasher::new();
         self.thumb.hash(&mut hash);
         let _guard = LOCKS[hash.finish() as usize % LOCKS.len()].lock().unwrap();
-        if let Ok(pix) = checked(&self.thumb) {
+        let cached = checked(&self.thumb).ok();
+        let pending = self.sample.as_ref().filter(|s| s.get().is_none());
+        if pending.is_none()
+            && let Some(pix) = cached
+        {
+            return Ok(pix);
+        }
+        let decoded = crate::decode::read(&self.path, (768, 432), true)?;
+        let publish_sample = || {
+            if let Some(slot) = pending {
+                let _ = slot.set(crate::palette::local_palette(
+                    &decoded.image,
+                    decoded.original,
+                ));
+            }
+        };
+        if let Some(pix) = cached {
+            publish_sample();
             return Ok(pix);
         }
         let tmp = self.thumb.with_extension(format!(
@@ -159,41 +176,36 @@ impl Item {
             thread::current().id()
         ));
         let generate = || -> Result<Pixels> {
-            if Command::new("vipsthumbnail")
-                .arg(&self.path)
-                .args(["--size", "768x432", "--smartcrop", "centre", "-o"])
-                .arg(&tmp)
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-                && let Ok(pix) = checked(&tmp)
-            {
-                return Ok(pix);
+            let source = &decoded.image;
+            let (w, h) = (source.width(), source.height());
+            // Crop first to avoid allocating a huge resized panorama.
+            let (cw, ch) = if u64::from(w) * 9 > u64::from(h) * 16 {
+                (((h as u64 * 16 / 9) as u32).max(1), h)
+            } else {
+                (w, ((w as u64 * 9 / 16) as u32).max(1))
+            };
+            let cropped = if (cw, ch) == (w, h) {
+                source.resize_exact(768, 432, FilterType::Triangle)
+            } else {
+                source
+                    .crop_imm((w - cw) / 2, (h - ch) / 2, cw, ch)
+                    .resize_exact(768, 432, FilterType::Triangle)
             }
-            let (w, h) = ImageReader::open(&self.path)?
-                .with_guessed_format()?
-                .into_dimensions()?;
-            // Limit the intermediate surface of extreme panoramas.
-            anyhow::ensure!(
-                w > 0
-                    && h > 0
-                    && u64::from(w) * 432 <= u64::from(h) * 16384
-                    && u64::from(h) * 768 <= u64::from(w) * 16384,
-                "Extreme aspect ratio · install libvips"
-            );
-            let img = ImageReader::open(&self.path)?
-                .with_guessed_format()?
-                .decode()?;
-            let cropped = img.resize_to_fill(768, 432, FilterType::Triangle);
-            {
-                let mut file = fs::File::create(&tmp)?;
-                let mut encoder = JpegEncoder::new_with_quality(&mut file, 85);
-                encoder.encode_image(&cropped.to_rgb8())?;
-            }
+            .into_rgb8();
+            let input = turbojpeg::Image {
+                pixels: cropped.as_raw().as_slice(),
+                width: 768,
+                height: 432,
+                pitch: 768 * 3,
+                format: turbojpeg::PixelFormat::RGB,
+            };
+            let jpeg = turbojpeg::compress(input, 85, turbojpeg::Subsamp::Sub2x2)?;
+            fs::write(&tmp, &*jpeg)?;
             checked(&tmp)
         };
         let result = generate().and_then(|pix| {
             fs::rename(&tmp, &self.thumb)?;
+            publish_sample();
             Ok(pix)
         });
         if result.is_err() {
@@ -234,13 +246,10 @@ pub fn load(i: &Item, full: bool, w: i32, h: i32) -> Result<Pixels> {
     if !full {
         return i.thumbnail();
     }
-    let decoded = ImageReader::open(&i.path)
-        .and_then(|r| r.with_guessed_format())
-        .map_err(anyhow::Error::from)
-        .and_then(|r| r.decode().map_err(anyhow::Error::from));
-    match decoded {
-        Ok(img) => {
-            let (tw, th) = (w.max(1) as u32, h.max(1) as u32);
+    let (tw, th) = (w.max(1) as u32, h.max(1) as u32);
+    match crate::decode::read(&i.path, (tw, th), false) {
+        Ok(decoded) => {
+            let img = decoded.image;
             let scaled = if img.width() > tw || img.height() > th {
                 img.resize(tw, th, FilterType::Triangle)
             } else {
@@ -272,7 +281,7 @@ impl Pool {
             std::sync::Condvar::new(),
             std::sync::atomic::AtomicBool::new(false),
         ));
-        let (send, results) = mpsc::sync_channel(3);
+        let (send, results) = mpsc::sync_channel(1);
         for _ in 0..decoder_count(queued) {
             let q = work.clone();
             let tx = send.clone();

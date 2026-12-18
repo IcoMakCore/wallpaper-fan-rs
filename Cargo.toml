@@ -1,6 +1,6 @@
 [package]
 name = "wallpaper-fan-rs"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Animated Linux wallpaper picker for Wayland and X11"
@@ -14,6 +14,8 @@ khronos-egl = { version = "6", features = ["static"] }
 glow = "0.16"
 cairo-rs = { version = "0.21", features = ["png"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+png = "0.18"
+turbojpeg = { version = "1.6", default-features = false, features = ["cmake"] }
 x11-dl = "2.21"
 serde_json = "1"
 libc = "0.2"

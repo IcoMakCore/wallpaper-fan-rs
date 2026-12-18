@@ -18,7 +18,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libwayland-dev libegl-dev libxkbcommon-dev \
+            cmake nasm pkg-config libwayland-dev libegl-dev libxkbcommon-dev \
             libcairo2-dev libfontconfig1-dev
 
       - uses: dtolnay/rust-toolchain@stable

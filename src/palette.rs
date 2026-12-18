@@ -94,18 +94,22 @@ impl Profile {
         (&self.scheme, self.light, self.black, item.thumb.file_name()).hash(&mut h);
         cache()
             .join(if self.local {
-                "palettes-local-v1"
+                "palettes-local-v2"
             } else {
                 "palettes-v1"
             })
             .join(format!("{:016x}.json", h.finish()))
     }
     pub fn restore(&self, item: &mut Item) {
+        item.sample = None;
         let data = json(self.path(item));
         if data["incomplete"] == true {
             item.state = State::Invalid("Incomplete image");
         } else if data.is_object() {
             apply(item, &data);
+        }
+        if self.local && item.state.pending() {
+            item.sample = Some(Default::default());
         }
     }
     pub fn inspect(&self, item: &mut Item) {
@@ -115,10 +119,14 @@ impl Profile {
             return;
         }
         if self.local {
-            if let Some(data) = local_palette(path)
-                && apply(item, &data)
+            // The thumbnail worker and palette queue share the uncropped sample.
+            let slot = item.sample.get_or_insert_with(Default::default).clone();
+            if (slot.get().is_some() || item.thumbnail().is_ok())
+                && let Some(data) = slot.get()
+                && apply(item, data)
             {
-                self.store(item, &data);
+                self.store(item, data);
+                item.sample = None;
             } else {
                 item.state = State::Invalid("Cannot decode image");
             }
@@ -182,13 +190,7 @@ impl Profile {
 }
 /// Sample the original without retaining a full-size texture. Group similar
 /// pixels into RGB bins so JPEG noise does not split a dominant colour.
-fn local_palette(path: &std::path::Path) -> Option<Value> {
-    let reader = image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?;
-    let img = reader.decode().ok()?;
-    let (w, h) = (img.width(), img.height());
+pub fn local_palette(img: &image::DynamicImage, (w, h): (u32, u32)) -> Value {
     let small = img.thumbnail(96, 96).into_rgba8();
     let mut bins = [[0u32; 4]; 512];
     for p in small.pixels() {
@@ -202,14 +204,14 @@ fn local_palette(path: &std::path::Path) -> Option<Value> {
             bin[k + 1] += p[k] as u32;
         }
     }
-    let [n, r, g, b] = bins.into_iter().max_by_key(|v| v[0])?;
+    let [n, r, g, b] = bins.into_iter().max_by_key(|v| v[0]).unwrap();
     let source = [r, g, b].map(|v| v.checked_div(n).unwrap_or(120));
     let tint = |rgb: [u32; 3], base: u32| {
         let [r, g, b] = rgb.map(|c| base + c / 3);
         format!("#{r:02x}{g:02x}{b:02x}")
     };
     let [r, g, b] = source;
-    Some(serde_json::json!({
+    serde_json::json!({
         "source_color": format!("#{r:02x}{g:02x}{b:02x}"),
         "primary": tint(source, 160),
         "secondary": tint([g, b, r], 150),
@@ -224,7 +226,7 @@ fn local_palette(path: &std::path::Path) -> Option<Value> {
         "on_primary_container": "#ffffff",
         "width": w,
         "height": h
-    }))
+    })
 }
 
 fn apply(i: &mut Item, v: &Value) -> bool {

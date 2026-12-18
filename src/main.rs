@@ -1,5 +1,6 @@
 mod app;
 mod backend;
+mod decode;
 mod gpu;
 mod layout;
 mod library;
@@ -177,6 +178,7 @@ fn should_animate(
 
 fn run_wayland(
     conn: Connection,
+    egl_display: khronos_egl::Display,
     app: app::App,
     ipc: &UnixDatagram,
     mut blog: BenchLog,
@@ -204,7 +206,7 @@ fn run_wayland(
     let (loading, jobs) = initial_jobs(&win.app);
     let pool = Pool::new(w, h, &jobs);
     pool.push(jobs);
-    let gpu = gpu::Gpu::new_wayland(&conn, win.wl_surface(), w, h)?;
+    let gpu = gpu::Gpu::new_wayland(egl_display, win.wl_surface(), w, h)?;
     let mut renderer = render::Renderer::new(gpu, &win.app, pool, loading);
     let mut last_input = Instant::now();
     win.app.start = last_input;
@@ -464,11 +466,14 @@ fn main() -> Result<()> {
         "Missing HOME for settings and cache"
     );
     let cfg = settings("settings.json");
+    let active = std::sync::OnceLock::new();
     let dir = env::var_os("FAN_DIR")
         .map(PathBuf::from)
         .or_else(|| cfg["wallpaperDir"].as_str().map(expand_dir))
         .or_else(|| {
-            current()
+            active
+                .get_or_init(current)
+                .as_ref()
                 .and_then(|path| path.parent().map(PathBuf::from))
                 .filter(|dir| dir.is_dir())
         })
@@ -476,35 +481,39 @@ fn main() -> Result<()> {
     if arg == "prepare" {
         let profile = palette::Profile::detect();
         let items = scan(&dir, &profile)?;
-        let mut failed = 0;
-        for slice in items.chunks(4) {
-            std::thread::scope(|s| {
-                let jobs: Vec<_> = slice
-                    .iter()
-                    .map(|i| {
-                        s.spawn(|| {
+        // A slow panorama must not stall the other workers at a chunk boundary.
+        let queue = std::sync::Mutex::new(items.iter());
+        let failed = std::thread::scope(|s| {
+            let workers = std::thread::available_parallelism()
+                .map_or(2, usize::from)
+                .min(4);
+            let jobs: Vec<_> = (0..workers)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut errors = 0;
+                        loop {
+                            let next = queue.lock().unwrap().next();
+                            let Some(i) = next else { break };
                             let mut item = i.clone();
                             if item.state.pending() {
                                 profile.inspect(&mut item);
                             }
-                            anyhow::ensure!(
-                                item.state == palette::State::Ready,
-                                "{}: {:?}",
-                                item.name,
-                                item.state
-                            );
-                            item.prepare()
-                        })
+                            if item.state != palette::State::Ready {
+                                eprintln!("{}: {:?}", item.name, item.state);
+                                errors += 1;
+                            } else if !(profile.local && i.state.pending())
+                                && let Err(e) = item.prepare()
+                            {
+                                eprintln!("{e:#}");
+                                errors += 1;
+                            }
+                        }
+                        errors
                     })
-                    .collect();
-                for j in jobs {
-                    if let Err(e) = j.join().unwrap() {
-                        failed += 1;
-                        eprintln!("{e:#}")
-                    }
-                }
-            });
-        }
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).sum::<usize>()
+        });
         println!("{} ready, {} errors", items.len() - failed, failed);
         anyhow::ensure!(failed == 0, "some images failed");
         return Ok(());
@@ -513,15 +522,21 @@ fn main() -> Result<()> {
     let ipc = UnixDatagram::bind(&sockpath)?;
     let _guard = Socket(sockpath);
     ipc.set_nonblocking(true)?;
-    let now = std::thread::spawn(current);
+    let now = std::thread::spawn(move || active.into_inner().unwrap_or_else(current));
     let files = std::thread::spawn({
         let d = dir.clone();
         move || {
             let profile = palette::Profile::detect();
-            let detected = backend::detect_backend().map(|b| b.name());
+            let detected = backend::detect_with_noctalia(!profile.local).map(|b| b.name());
             (scan(&d, &profile), profile, detected)
         }
     });
+    // Load the display driver on the render thread while the filesystem and
+    // Noctalia workers are still running. No GL context crosses threads.
+    let forced = env::var("FAN_BACKEND").ok();
+    let wayland = connect_wayland(forced.as_deref())?
+        .map(|conn| gpu::Gpu::init_wayland(&conn).map(|display| (conn, display)))
+        .transpose()?;
     ui::fonts();
     let (items, profile, detected) = files.join().unwrap();
     let (items, folder_error) = match items {
@@ -553,38 +568,38 @@ fn main() -> Result<()> {
     }
 
     let blog = BenchLog::new(launched, bench, trace);
-    let forced = env::var("FAN_BACKEND").ok();
-    match forced.as_deref() {
-        Some("x11") => run_x11(app, &ipc, blog),
-        Some("wayland-xdg") => {
-            let conn = Connection::connect_to_env()
-                .context("Cannot connect to Wayland · check WAYLAND_DISPLAY")?;
-            run_wayland(conn, app, &ipc, blog, true)
-        }
-        Some("wayland") => {
-            let conn = Connection::connect_to_env()
-                .context("Cannot connect to Wayland · check WAYLAND_DISPLAY")?;
-            run_wayland(conn, app, &ipc, blog, false)
-        }
-        _ => {
-            let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-            let has_x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-            if has_wayland {
-                match Connection::connect_to_env() {
-                    Ok(conn) => run_wayland(conn, app, &ipc, blog, false),
-                    Err(e) if has_x11 => {
-                        eprintln!("Wayland unavailable ({e}), falling back to X11");
-                        run_x11(app, &ipc, blog)
-                    }
-                    Err(e) => Err(e).context("Cannot connect to Wayland · check WAYLAND_DISPLAY"),
-                }
-            } else if has_x11 {
-                run_x11(app, &ipc, blog)
-            } else {
-                Err(anyhow::anyhow!(
-                    "No display server found · set WAYLAND_DISPLAY or DISPLAY"
-                ))
+    if let Some((conn, display)) = wayland {
+        run_wayland(
+            conn,
+            display,
+            app,
+            &ipc,
+            blog,
+            forced.as_deref() == Some("wayland-xdg"),
+        )
+    } else {
+        run_x11(app, &ipc, blog)
+    }
+}
+
+fn connect_wayland(forced: Option<&str>) -> Result<Option<Connection>> {
+    if forced == Some("x11") {
+        return Ok(None);
+    }
+    let explicit = matches!(forced, Some("wayland" | "wayland-xdg"));
+    let x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    if explicit || env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        match Connection::connect_to_env() {
+            Ok(conn) => return Ok(Some(conn)),
+            Err(e) if x11 && !explicit => {
+                eprintln!("Wayland unavailable ({e}), falling back to X11")
             }
+            Err(e) => return Err(e).context("Cannot connect to Wayland · check WAYLAND_DISPLAY"),
         }
     }
+    anyhow::ensure!(
+        x11,
+        "No display server found · set WAYLAND_DISPLAY or DISPLAY"
+    );
+    Ok(None)
 }

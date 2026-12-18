@@ -21,7 +21,7 @@ with TemporaryDirectory() as tmp:
     for size, ext in [("64x128", "png"), ("500x150", "jpg"), ("200x200", "webp")]:
         sp.run(["magick", "-size", size, "xc:red", images / f"red.{ext}"], check=True)
     print(prepare())
-    palettes = list((cache / "palettes-local-v1").glob("*.json"))
+    palettes = list((cache / "palettes-local-v2").glob("*.json"))
     assert len(palettes) == 3 and not (cache / "palettes-v1").exists()
     for path in palettes:
         data = json.loads(path.read_text())

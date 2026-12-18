@@ -901,7 +901,6 @@ pub fn panel(a: &mut App) -> Pixels {
         },
     );
     m.hits = hits;
-    m.dirty = false;
     pixels
 }
 

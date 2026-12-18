@@ -145,11 +145,14 @@ fn cmd_ok(program: &str, args: &[&str]) -> bool {
 }
 
 pub fn detect_backend() -> Option<Backend> {
+    detect_with_noctalia(noctalia_running())
+}
+pub fn detect_with_noctalia(running: bool) -> Option<Backend> {
     let is_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     let is_x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
 
     // 1. Running wallpaper daemons / shells first
-    if noctalia_running() {
+    if running {
         return Some(Backend::Noctalia);
     }
     if is_wayland && has_tool("awww") && cmd_ok("awww", &["query"]) {

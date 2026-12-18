@@ -201,6 +201,7 @@ impl Renderer {
             }
         }
         if a.dirty || a.menu.dirty {
+            a.menu.dirty = false;
             if let Some(old) = self.panel.take() {
                 self.gpu.free(old);
             }

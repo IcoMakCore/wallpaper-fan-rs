@@ -12,6 +12,14 @@ Fast, standalone animated wallpaper picker for Linux (**Wayland** and **X11**). 
 
 ---
 
+## Beta 4
+
+[Download the Linux x86-64 executable](https://github.com/IcoMakCore/wallpaper-fan-rs/releases/download/v0.1.0-beta.4/wallpaper-fan-rs) or [view release notes and checksums](https://github.com/IcoMakCore/wallpaper-fan-rs/releases/tag/v0.1.0-beta.4).
+
+The picker now stops redrawing when idle. On Wayland, driver initialization overlaps library scanning and appearance queries. Local colours and thumbnails share an uncropped, reduced-resolution decode. Local palettes are rebuilt once in a separate cache and can differ slightly from earlier versions. Noctalia still derives its colours from the original file.
+
+JPEG decoding uses scaled DCT where supported. Large non-interlaced PNG files are reduced row by row. The decoder pool uses a 96 MiB scheduling budget based on estimated costs. This is not a process RAM cap. A single large job can run alone, and progressive JPEG, WebP or interlaced PNG images may need more memory. Images above 128 megapixels and JPEG files over 128 MiB are rejected. The picker may flag truncated files that previous versions accepted.
+
 ## Install (Prebuilt Binary)
 
 1. Download **`wallpaper-fan-rs`** from the [Releases](https://github.com/IcoMakCore/wallpaper-fan-rs/releases) page.
@@ -35,15 +43,15 @@ Fast, standalone animated wallpaper picker for Linux (**Wayland** and **X11**). 
 1. Install the build dependencies:
    - **Arch / CachyOS**:
      ```sh
-     sudo pacman -S --needed base-devel git pkgconf wayland libglvnd libxkbcommon cairo fontconfig
+     sudo pacman -S --needed base-devel cmake nasm git pkgconf wayland libglvnd libxkbcommon cairo fontconfig
      ```
    - **Ubuntu / Debian**:
      ```sh
-     sudo apt install build-essential git pkg-config libwayland-dev libegl-dev libxkbcommon-dev libcairo2-dev libfontconfig1-dev
+     sudo apt install build-essential git cmake nasm pkg-config libwayland-dev libegl-dev libxkbcommon-dev libcairo2-dev libfontconfig1-dev
      ```
    - **Fedora**:
      ```sh
-     sudo dnf install gcc git pkgconf-pkg-config wayland-devel libglvnd-devel libxkbcommon-devel cairo-devel fontconfig-devel
+     sudo dnf install gcc cmake nasm git pkgconf-pkg-config wayland-devel libglvnd-devel libxkbcommon-devel cairo-devel fontconfig-devel
      ```
 2. Install Rust and Cargo from [rustup.rs](https://rustup.rs) if not already installed.
 3. Clone, build and install:
@@ -63,7 +71,7 @@ Fast, standalone animated wallpaper picker for Linux (**Wayland** and **X11**). 
 
 - **Display servers**: Wayland (`wlr-layer-shell` overlay with automatic `xdg-shell` fullscreen fallback for GNOME/Mutter) and X11.
 - **Wallpaper backends (auto-detected)**: `awww`, `swww`, `hyprpaper`, `swaybg`, `wbg`, Sway, KDE Plasma, GNOME, XFCE, Cinnamon, MATE, `feh`, `xwallpaper`, `nitrogen`, `hsetroot`, Noctalia — or any custom command with `{}` in Settings.
-- **Image formats**: JPG, JPEG, PNG, WebP (built-in Rust decoders; optional `libvips` speeds up thumbnails).
+- **Image formats**: JPG, JPEG, PNG, WebP (bundled libjpeg-turbo, streaming PNG downsampling and Rust image decoders).
 
 ---
 

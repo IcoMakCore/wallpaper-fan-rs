@@ -14,6 +14,7 @@ parser.add_argument("compositor", choices=["sway", "labwc"])
 parser.add_argument("--standalone", action="store_true")
 parser.add_argument("--binary", type=Path, default=Path("target/release/wallpaper-fan-rs"))
 parser.add_argument("--resize", action="store_true")
+parser.add_argument("--check-idle", action="store_true")
 parser.add_argument("--mode", default="1920x1080")
 parser.add_argument("--scale", type=float, default=1.0)
 args = parser.parse_args()
@@ -77,7 +78,7 @@ with tempfile.TemporaryDirectory(prefix="fan-test-") as tmp:
                         if addr.exists() or client.poll() is not None:
                             break
                         time.sleep(0.05)
-                    time.sleep(1.3)
+                    time.sleep(3.0 if args.check_idle else 1.3)
                     if args.resize:
                         display = next(home.glob("sway-ipc*.sock"))
                         sp.run(["swaymsg", "-s", str(display), "output * mode 1600x900 scale 1"],
@@ -95,6 +96,10 @@ with tempfile.TemporaryDirectory(prefix="fan-test-") as tmp:
                     client.wait()
             output.seek(0)
             lines = output.read().decode(errors="replace").splitlines()
+            if args.check_idle:
+                idle = [line for line in lines if line.startswith("frame ")
+                        and 1_800_000 < int(line.split()[1]) < 2_800_000]
+                assert not idle, f"{len(idle)} unexpected idle frames before opening Settings"
             changes = [s.split()[-1] for s in lines if s.startswith("switch ")]
             if (client.returncode or addr.exists() or changes != ["deck", "fan", "carousel"]
                     or not all(any(s.startswith(prefix) for s in lines)

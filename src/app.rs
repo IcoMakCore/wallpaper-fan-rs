@@ -344,7 +344,8 @@ impl App {
             return;
         }
         let profile = Profile::detect();
-        self.detected_backend = crate::backend::detect_backend().map(|b| b.name());
+        self.detected_backend =
+            crate::backend::detect_with_noctalia(!profile.local).map(|b| b.name());
         match scan(&self.dir, &profile) {
             Ok(mut items) => {
                 let old = self.item().map(|i| i.path.clone());
@@ -675,6 +676,7 @@ mod tests {
         for j in 0..24 {
             let p = PathBuf::from(format!("test-{j}.jpg"));
             files.push(Item {
+                sample: None,
                 path: p.clone(),
                 thumb: p,
                 name: format!("{j}.jpg"),
